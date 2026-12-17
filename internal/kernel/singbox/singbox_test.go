@@ -11,6 +11,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/sagernet/sing-box/adapter"
+	singbuf "github.com/sagernet/sing/common/buf"
 	singM "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/time/rate"
 )
@@ -323,5 +324,84 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	cancelWrite()
 	if n, err := writeTracked.Write([]byte("a")); !errors.Is(err, context.Canceled) || n != 0 {
 		t.Fatalf("second Write() = (%d, %v), want (0, context canceled)", n, err)
+	}
+}
+
+type testPacketConn struct {
+	closed bool
+}
+
+func (c *testPacketConn) ReadPacket(*singbuf.Buffer) (singM.Socksaddr, error) {
+	return singM.Socksaddr{}, errors.New("eof")
+}
+func (c *testPacketConn) WritePacket(*singbuf.Buffer, singM.Socksaddr) error { return nil }
+func (c *testPacketConn) Close() error                                       { c.closed = true; return nil }
+func (c *testPacketConn) LocalAddr() net.Addr                                { return &net.UDPAddr{} }
+func (c *testPacketConn) SetDeadline(time.Time) error                        { return nil }
+func (c *testPacketConn) SetReadDeadline(time.Time) error                    { return nil }
+func (c *testPacketConn) SetWriteDeadline(time.Time) error                   { return nil }
+
+func TestConnTrackerNormalizesIPv4MappedIPv6SourceIP(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
+		if uuid == "uuid-1" {
+			return 1, true
+		}
+		return 0, false
+	})
+
+	// First TCP connection arrives as IPv4-mapped IPv6.
+	c1 := &testConn{}
+	w1 := tracker.RoutedConnection(context.Background(), c1, testInboundContext("uuid-1", "::ffff:192.0.2.5"), nil, nil)
+	if w1 == c1 || c1.closed {
+		t.Fatal("first connection from ::ffff:192.0.2.5 should be admitted")
+	}
+
+	// Second TCP connection and a UDP session from plain IPv4 192.0.2.5 must
+	// share the exact same canonical IP slot under device_limit=1.
+	c2 := &testConn{}
+	w2 := tracker.RoutedConnection(context.Background(), c2, testInboundContext("uuid-1", "192.0.2.5"), nil, nil)
+	if w2 == c2 || c2.closed {
+		t.Fatal("plain IPv4 matching prior mapped IPv6 must not be double-counted")
+	}
+
+	p1 := &testPacketConn{}
+	wp1 := tracker.RoutedPacketConnection(context.Background(), p1, testInboundContext("uuid-1", "::ffff:192.0.2.5"), nil, nil)
+	if wp1 == p1 || p1.closed {
+		t.Fatal("UDP session from mapped IPv6 must share the canonical IP slot")
+	}
+
+	// A genuinely different IP must be rejected when device_limit=1 is full.
+	c3 := &testConn{}
+	w3 := tracker.RoutedConnection(context.Background(), c3, testInboundContext("uuid-1", "192.0.2.6"), nil, nil)
+	if w3 != c3 || !c3.closed {
+		t.Fatal("different IP 192.0.2.6 should be rejected when limit=1 is full")
+	}
+
+	_, aliveIPs, userConns, connCount := tracker.GetUserTraffic()
+	if len(aliveIPs[1]) != 1 || !aliveIPs[1]["192.0.2.5"] {
+		t.Fatalf("aliveIPs[1] = %#v, want canonical {\"192.0.2.5\": true}", aliveIPs[1])
+	}
+	if userConns[1] != 3 || connCount != 3 {
+		t.Fatalf("userConns[1]=%d connCount=%d, want 3/3", userConns[1], connCount)
+	}
+
+	// Invalid (zero) source addr must not pollute aliveIPs with "invalid IP".
+	c4 := &testConn{}
+	w4 := tracker.RoutedConnection(context.Background(), c4, adapter.InboundContext{User: "uuid-1"}, nil, nil)
+	_, aliveIPs, _, _ = tracker.GetUserTraffic()
+	if len(aliveIPs[1]) != 1 {
+		t.Fatalf("invalid source addr polluted aliveIPs: %#v", aliveIPs[1])
+	}
+	_ = w4.Close()
+	_ = w1.Close()
+	_ = w2.Close()
+	_ = wp1.Close()
+
+	// UpdateGlobalDevices should also unmap IPv4-mapped IPv6 entries.
+	tracker.UpdateGlobalDevices(map[int][]string{1: {"::ffff:198.51.100.8"}})
+	if tracker.checkDeviceGate(tracker.users[1], 1, "198.51.100.8", 1) {
+		t.Fatal("global mapped IPv6 should match canonical IPv4")
 	}
 }

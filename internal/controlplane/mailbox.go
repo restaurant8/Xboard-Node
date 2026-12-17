@@ -15,6 +15,7 @@ type MailboxState struct {
 	TrafficStatsInterval    int
 	HasConfig               bool
 	HasUsers                bool
+	ExplicitClear           bool
 	HasDevices              bool
 	HasTrafficStatsSettings bool
 	NeedsReconcile          bool
@@ -33,6 +34,7 @@ type NodeMailbox struct {
 	trafficStatsInterval      int
 	dirtyConfig               bool
 	dirtyUsers                bool
+	explicitClear             bool
 	dirtyDevices              bool
 	dirtyTrafficStatsSettings bool
 	needsReconcile            bool
@@ -66,6 +68,16 @@ func (m *NodeMailbox) SeedBaseline(users []model.UserSpec, config *model.NodeSpe
 	}
 }
 
+// Accept a REST snapshot only if no newer user event awaits delivery.
+func (m *NodeMailbox) UpdateBaseline(users []model.UserSpec) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.dirtyUsers {
+		m.users = cloneUsers(users)
+		m.hasFullUserState = true
+	}
+}
+
 func (m *NodeMailbox) Apply(event Event) {
 	m.mu.Lock()
 	changed := false
@@ -83,9 +95,13 @@ func (m *NodeMailbox) Apply(event Event) {
 			m.dirtyTrafficStatsSettings = true
 			changed = true
 		}
+	case EventPullUsers:
+		m.needsReconcile = true
+		changed = true
 	case EventSyncUsers:
 		if event.Users != nil {
 			m.users = cloneUsers(event.Users)
+			m.explicitClear = false
 			m.dirtyUsers = true
 			m.hasFullUserState = true
 			changed = true
@@ -98,6 +114,7 @@ func (m *NodeMailbox) Apply(event Event) {
 		}
 	case EventSyncUserDelta:
 		if len(event.DeltaUsers) > 0 {
+			hadUsers := len(m.users) > 0
 			if !m.hasFullUserState {
 				m.needsReconcile = true
 				changed = true
@@ -105,6 +122,7 @@ func (m *NodeMailbox) Apply(event Event) {
 				m.needsReconcile = true
 				changed = true
 			} else {
+				m.explicitClear = event.DeltaAction == "remove" && len(m.users) == 0 && (hadUsers || m.explicitClear)
 				m.dirtyUsers = true
 				changed = true
 			}
@@ -141,6 +159,8 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 	if m.dirtyUsers {
 		state.Users = cloneUsers(m.users)
 		state.HasUsers = true
+		state.ExplicitClear = m.explicitClear
+		m.explicitClear = false
 		m.dirtyUsers = false
 	}
 	if m.dirtyDevices && m.deviceUsers != nil {
@@ -278,7 +298,7 @@ func applyUserDelta(users *[]model.UserSpec, action string, delta []model.UserSp
 			}
 			filtered = append(filtered, user)
 		}
-		current = append([]model.UserSpec(nil), filtered...)
+		current = filtered
 	default:
 		return false
 	}

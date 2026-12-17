@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,13 +50,14 @@ import (
 //  3. "file" (if both CertFile and KeyFile paths are provided)
 //  4. "none" (default)
 type Manager struct {
-	cfg config.CertConfig
+	renewalMu  sync.Mutex
+	generation uint64
+	cfg        config.CertConfig
 
 	// Atomic so the ACME renewal goroutine can swap without racing readers.
 	mat atomic.Pointer[certMaterial]
 
 	magic           *certmagic.Config
-	renewed         atomic.Bool
 	acmeStarted     bool
 	acmeFingerprint string
 	acmeCancel      context.CancelFunc
@@ -152,7 +154,9 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 	}
 
 	oldTLS := m.TLSCert()
+	m.renewalMu.Lock()
 	m.cfg = newCfg
+	m.renewalMu.Unlock()
 
 	if err := m.Start(ctx); err != nil {
 		return false, fmt.Errorf("cert reconfigure: %w", err)
@@ -165,6 +169,9 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 // tearDownACME cancels the running certmagic background goroutines and clears
 // related state so a fresh ACME init can run.
 func (m *Manager) tearDownACME() {
+	m.renewalMu.Lock()
+	m.generation++
+	m.renewalMu.Unlock()
 	if m.acmeCancel != nil {
 		m.acmeCancel()
 		m.acmeCancel = nil
@@ -246,7 +253,6 @@ func (m *Manager) HasCert() bool {
 	mat := m.mat.Load()
 	return mat != nil && len(mat.certPEM) > 0 && len(mat.keyPEM) > 0
 }
-func (m *Manager) CertRenewed() bool { return m.renewed.Swap(false) }
 
 // TLSCert returns the current PEM material as a kernel.TLSCert.
 func (m *Manager) TLSCert() kernel.TLSCert {
@@ -404,6 +410,11 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 		return fmt.Errorf("create cert dir: %w", err)
 	}
 
+	domain := m.cfg.Domain
+	m.renewalMu.Lock()
+	m.generation++
+	generation := m.generation
+	m.renewalMu.Unlock()
 	storage := &certmagic.FileStorage{Path: m.cfg.CertDir}
 
 	var magic *certmagic.Config
@@ -427,12 +438,16 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 			if issuerKey == "" {
 				return nil
 			}
-			if err := m.loadPEMFromStorage(evtCtx, storage, issuerKey, m.cfg.Domain); err != nil {
+			m.renewalMu.Lock()
+			defer m.renewalMu.Unlock()
+			if generation != m.generation {
+				return nil
+			}
+			if err := m.loadPEMFromStorage(evtCtx, storage, issuerKey, domain); err != nil {
 				nlog.Core().Error("failed to reload cert after renewal", "error", err)
 				return nil
 			}
-			m.renewed.Store(true)
-			nlog.Core().Info("TLS certificate reloaded after renewal", "domain", m.cfg.Domain)
+			nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
 			return nil
 		},
 	})
@@ -471,7 +486,7 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 	}
 
 	issuerKey := magic.Issuers[0].IssuerKey()
-	if err := m.loadPEMFromStorage(acmeCtx, storage, issuerKey, m.cfg.Domain); err != nil {
+	if err := m.loadPEMFromStorage(acmeCtx, storage, issuerKey, domain); err != nil {
 		acmeCancel()
 		return fmt.Errorf("load cert from storage: %w", err)
 	}

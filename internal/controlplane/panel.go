@@ -37,12 +37,13 @@ func (p *PanelControlPlane) SupportsReporting() bool     { return true }
 func (p *PanelControlPlane) SupportsDeviceReports() bool { return true }
 
 func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error) {
-	hs, err := p.client.Handshake()
+	hs, err := p.client.HandshakeContext(ctx, true)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("handshake: %w", err)
 	}
 
 	bootstrap := Bootstrap{
+		SnapshotEpoch:        hs.SnapshotEpoch,
 		PushInterval:         hs.Settings.PushInterval,
 		PullInterval:         hs.Settings.PullInterval,
 		TrafficStatsMode:     hs.Settings.TrafficStatsMode,
@@ -54,14 +55,14 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	}
 
 	nlog.Core().Info("websocket disabled, using REST API")
-	configSnapshot, err := p.client.GetConfig()
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial config fetch: %w", err)
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("initial config is nil")
 	}
-	users, err := p.client.GetUsers()
+	users, err := p.client.GetUsersContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial user fetch: %w", err)
 	}
@@ -70,15 +71,26 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 		return Bootstrap{}, fmt.Errorf("initial config normalize: %w", err)
 	}
 	bootstrap.Users = model.UserSpecsFromPanel(users)
+	if configSnapshot.BaseConfig.TrafficStatsMode != "" {
+		bootstrap.TrafficStatsMode = configSnapshot.BaseConfig.TrafficStatsMode
+		bootstrap.TrafficStatsInterval = configSnapshot.BaseConfig.TrafficStatsInterval
+	}
 	return bootstrap, nil
 }
 
-func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	configSnapshot, err := p.client.GetConfig()
+func (p *PanelControlPlane) ResetETags() { p.client.ResetETags() }
+
+func (p *PanelControlPlane) Poll(ctx context.Context) (result Snapshot, err error) {
+	defer func() {
+		if err != nil {
+			p.ResetETags()
+		}
+	}()
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("poll config: %w", err)
 	}
-	users, err := p.client.GetUsers()
+	users, err := p.client.GetUsersContext(ctx)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("poll users: %w", err)
 	}
@@ -104,7 +116,7 @@ func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 }
 
 func (p *PanelControlPlane) Discover(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (PushClient, error) {
-	hs, err := p.client.Handshake()
+	hs, err := p.client.HandshakeContext(ctx, false)
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
@@ -120,18 +132,22 @@ func (p *PanelControlPlane) Discover(ctx context.Context, metricsFn func() map[s
 }
 
 func (p *PanelControlPlane) Report(payload ReportPayload) error {
-	return p.client.Report(
+	ctx := payload.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.client.ReportAt(ctx, payload.RecordAt,
 		payload.ReportID, payload.Traffic, payload.TrafficStats, payload.Alive, payload.Online, payload.UserConns,
 		payload.CPU, payload.Mem, payload.Swap, payload.Disk,
-		payload.Metrics,
+		payload.Metrics, payload.SnapshotVersion,
 	)
 }
 
-func (p *PanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) bool {
+func (p *PanelControlPlane) ReportDevices(push PushClient, devices map[int][]string, userConns map[int]int, snapshotVersion string) bool {
 	if push == nil {
 		return false
 	}
-	return push.SendDeviceReport(devices)
+	return push.SendDeviceReport(devices, userConns, snapshotVersion)
 }
 
 func (p *PanelControlPlane) Metrics() APIMetrics {
@@ -181,6 +197,11 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 
 func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, error) {
 	translated := Event{Type: EventType(event.Type), DeltaAction: event.DeltaAction, DeviceUsers: event.DeviceUsers}
+	if event.Type == panel.WSEventSyncSettings && event.Settings != nil {
+		translated.Type = EventSyncConfig
+		translated.TrafficStatsMode = event.Settings.TrafficStatsMode
+		translated.TrafficStatsInterval = event.Settings.TrafficStatsInterval
+	}
 	if event.Config != nil {
 		var err error
 		translated.Config, err = model.NodeSpecFromPanelValidated(event.Config, kcfg)
@@ -201,6 +222,6 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 
 func (p *panelPushClient) Run(ctx context.Context) { p.inner.Run(ctx) }
 func (p *panelPushClient) IsConnected() bool       { return p.inner.IsConnected() }
-func (p *panelPushClient) SendDeviceReport(devices map[int][]string) bool {
-	return p.inner.SendDeviceReport(devices)
+func (p *panelPushClient) SendDeviceReport(devices map[int][]string, userConns map[int]int, snapshotVersion string) bool {
+	return p.inner.SendDeviceReport(devices, userConns, snapshotVersion)
 }

@@ -35,6 +35,7 @@ const drainTimeout = 5 * time.Second
 // UpdatableInbound interface, which hot-swaps user credentials without
 // restarting listeners — zero connection disruption.
 type SingBox struct {
+	kernel.TrafficHandoff
 	cfg config.KernelConfig
 
 	mu     sync.RWMutex
@@ -158,7 +159,17 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	// Recycle old instance in background — drain then close.
 	if oldBox != nil {
-		go recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+		if oldTracker != nil {
+			oldTracker.SetTrafficStatsEnabled(false)
+		}
+		s.Retire(func(stop <-chan struct{}) map[int][2]int64 {
+			recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker, stop)
+			if oldTracker == nil {
+				return nil
+			}
+			final, _, _, _ := oldTracker.GetUserTraffic()
+			return final
+		})
 	}
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
@@ -168,7 +179,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 // recycleOldBox gracefully shuts down a previous sing-box instance in the
 // background. It closes listen sockets first, waits for connections to drain,
 // then hard-closes. This avoids blocking the new instance's startup.
-func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context.Context, oldTracker *ConnTracker) {
+func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context.Context, oldTracker *ConnTracker, stop <-chan struct{}) {
 	// Step 1: close listen sockets so no new connections arrive on old ports.
 	if im := service.FromContext[adapter.InboundManager](oldCtx); im != nil {
 		_ = im.Close()
@@ -181,7 +192,11 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 			if oldTracker.ActiveCount() == 0 {
 				break
 			}
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case <-stop:
+				deadline = time.Time{}
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 	}
 
@@ -341,7 +356,22 @@ func (s *SingBox) Stop() {
 	s.stop()
 }
 
+func (s *SingBox) StopAndCollect() map[int][2]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.box == nil {
+		return nil
+	}
+	s.stop()
+	if s.connTracker == nil {
+		return nil
+	}
+	traffic, _, _, _ := s.connTracker.GetUserTraffic()
+	return traffic
+}
+
 func (s *SingBox) stop() {
+	defer s.Finish()
 	if s.box == nil {
 		return
 	}
@@ -628,11 +658,14 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 // ─── Observability ──────────────────────────────────────────────────────────
 func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, userConns map[int]int, connCount int, err error) {
-	ct := s.connTrackerSafe()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ct := s.connTracker
 	if ct == nil {
 		return nil, nil, nil, 0, nil
 	}
 	traffic, aliveIPs, userConns, connCount = ct.GetUserTraffic()
+	s.Observe(traffic)
 	return traffic, aliveIPs, userConns, connCount, nil
 }
 

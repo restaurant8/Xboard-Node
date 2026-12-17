@@ -55,9 +55,71 @@ func main() {
 	runWithReload(rootCfg, *configPath)
 }
 
+// The caller drains the error channel only after every worker exits.
+func recordFailure(first chan<- error, cancel context.CancelFunc, err error) {
+	select {
+	case first <- err:
+	default:
+	}
+	cancel()
+}
+
+type readiness struct {
+	mu       sync.Mutex
+	ctx      context.Context
+	expected int
+	checks   []func() bool
+}
+
+func (r *readiness) start(ctx context.Context, instances []*config.Config) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ctx = ctx
+	r.checks = nil
+	r.expected = 0
+	for _, instance := range instances {
+		if instance.IsMachineMode() {
+			r.expected++
+		} else {
+			r.expected += len(instance.ExpandNodes())
+		}
+	}
+}
+
+func (r *readiness) register(check func() bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.checks = append(r.checks, check)
+}
+
+func (r *readiness) ready() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx == nil || r.ctx.Err() != nil || len(r.checks) != r.expected || r.expected == 0 {
+		return false
+	}
+	for _, check := range r.checks {
+		if !check() {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *readiness) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if !r.ready() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"status":"starting"}`))
+		return
+	}
+	w.Write([]byte(`{"status":"ready"}`))
+}
+
 // runWithReload restarts all node services when the config file changes.
 func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	var healthSrv *http.Server
+	var ready readiness
 	var healthPort int
 	startHealth := func(port int) {
 		if port <= 0 {
@@ -69,16 +131,18 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			os.Exit(1)
 		}
 		mux := http.NewServeMux()
+		mux.Handle("/readyz", &ready)
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"ok"}`))
 		})
 		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		srv := healthSrv
 		healthPort = port
 		go func() {
 			nlog.Core().Debug(fmt.Sprintf("health check listening on :%d", port))
-			if err := healthSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				nlog.Core().Warn("health check server stopped", "error", err)
 			}
 		}()
@@ -150,7 +214,8 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			startHealth(instances[0].HealthPort)
 		}
 
-		errCh := make(chan error, len(instances))
+		ready.start(ctx, instances)
+		errCh := make(chan error, 1)
 		doneCh := make(chan struct{})
 		var wg sync.WaitGroup
 		for _, instanceCfg := range instances {
@@ -161,10 +226,10 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 				if instanceCfg.IsMachineMode() {
 					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
 					orch := machine.New(instanceCfg)
-					if err := orch.Run(ctx); err != nil {
+					ready.register(orch.Ready)
+					if err := orch.Run(ctx); err != nil && ctx.Err() == nil {
 						nlog.Core().Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
-						errCh <- err
-						cancel()
+						recordFailure(errCh, cancel, err)
 					}
 					return
 				}
@@ -188,10 +253,10 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 							}
 						}
 						svc := service.New(nodeCfg)
-						if err := svc.Run(ctx); err != nil {
+						ready.register(svc.Ready)
+						if err := svc.Run(ctx); err != nil && ctx.Err() == nil {
 							nlog.Core().Error("node service exited with error", "instance", nodeCfg.InstanceID, "node_id", nodeCfg.Panel.NodeID, "error", err)
-							errCh <- err
-							cancel()
+							recordFailure(errCh, cancel, err)
 						}
 					}(idx)
 				}

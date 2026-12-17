@@ -3,7 +3,10 @@ package tracker
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +25,7 @@ const (
 // snapshot is an immutable point-in-time view of tracker state.
 // It is swapped atomically so readers never block writers.
 type snapshot struct {
+	version   string
 	traffic   map[int][2]int64        // userID → [upload, download] delta
 	aliveIPs  map[int]map[string]bool // userID → set of source IPs
 	online    map[int]int             // userID → distinct IP count (legacy)
@@ -64,7 +68,10 @@ type Tracker struct {
 	aliveIPsBuf map[int][]string
 
 	// lastAliveIPsHash detects changes to avoid duplicate reports.
-	lastAliveIPsHash string
+	lastAliveIPsHash    string
+	lastUserConnsHash   string
+	lastSnapshotVersion int64
+	snapshotEpoch       string
 
 	// lastAliveFlushAt tracks when alive IPs were last emitted so non-empty
 	// snapshots are periodically re-sent before panel-side TTL (300s) expires.
@@ -79,21 +86,51 @@ type Tracker struct {
 }
 
 func New() *Tracker {
+	return newWithNow(time.Now)
+}
+
+func newWithNow(nowFn func() time.Time) *Tracker {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	t := &Tracker{
 		lastSeen:             make(map[int][2]int64),
 		pendingTraffic:       make(map[int][2]int64),
 		aliveIPsBuf:          make(map[int][]string),
 		aliveRefreshInterval: defaultAliveRefreshInterval,
-		nowFunc:              time.Now,
+		nowFunc:              nowFn,
 		intervalSec:          10,
 	}
-	// Publish initial empty snapshot.
-	t.live.Store(&snapshot{
-		traffic:  make(map[int][2]int64),
-		aliveIPs: make(map[int]map[string]bool),
-		online:   make(map[int]int),
-	})
+	// Publish initial complete empty snapshot with an explicit empty userConns
+	// map and align lastUserConnsHash so no partial snapshot is emitted before
+	// the first kernel sample.
+	t.lastSnapshotVersion = nextPositiveVersion(0, nowFn().UnixNano())
+	initSnap := &snapshot{
+		version:   t.formatSnapshotVersion(t.lastSnapshotVersion),
+		traffic:   make(map[int][2]int64),
+		aliveIPs:  make(map[int]map[string]bool),
+		online:    make(map[int]int),
+		userConns: make(map[int]int),
+	}
+	t.lastUserConnsHash = calcUserConnsHash(initSnap.userConns)
+	t.live.Store(initSnap)
 	return t
+}
+
+func nextPositiveVersion(prev, candidate int64) int64 {
+	if prev < 0 {
+		prev = 0
+	}
+	if candidate < 1 {
+		candidate = 1
+	}
+	if candidate <= prev {
+		if prev < math.MaxInt64 {
+			return prev + 1
+		}
+		return math.MaxInt64
+	}
+	return candidate
 }
 
 // SetIntervalSeconds sets the Process() tick interval (seconds) used to derive
@@ -117,6 +154,14 @@ func (t *Tracker) Process(
 	connCount int,
 ) {
 	t.ProcessWithUserConns(cumTraffic, kernelAliveIPs, nil, connCount)
+}
+
+// ResetTrafficBaseline discards old cumulative counters on a full kernel
+// restart. Pending billable deltas and the connection snapshot are independent.
+func (t *Tracker) ResetTrafficBaseline() {
+	t.mu.Lock()
+	clear(t.lastSeen)
+	t.mu.Unlock()
 }
 
 // ProcessWithUserConns computes per-user traffic deltas and atomically
@@ -190,8 +235,18 @@ func (t *Tracker) ProcessWithUserConns(
 		}
 	}
 
+	// Version the kernel sample, not the later HTTP/WS send. Keep it positive
+	// and monotonic even if the wall clock is zero/negative or steps backwards.
+	nowFn := t.nowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	version := nextPositiveVersion(t.lastSnapshotVersion, nowFn().UnixNano())
+	t.lastSnapshotVersion = version
+
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
+		version:   t.formatSnapshotVersion(version),
 		traffic:   copyTrafficMap(t.pendingTraffic),
 		aliveIPs:  kernelAliveIPs, // kernel provides fresh copy each tick
 		online:    online,
@@ -236,11 +291,12 @@ func (t *Tracker) HasTraffic() bool {
 // active IP sets are periodically re-emitted (every 120s by default) so
 // long-lived connections do not expire from the panel's 300s device cache.
 func (t *Tracker) FlushAliveIPs() map[int][]string {
-	s := t.live.Load()
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.flushAliveIPsLocked(t.live.Load())
+}
 
+func (t *Tracker) flushAliveIPsLocked(s *snapshot) map[int][]string {
 	nowFn := t.nowFunc
 	if nowFn == nil {
 		nowFn = time.Now
@@ -254,9 +310,10 @@ func (t *Tracker) FlushAliveIPs() map[int][]string {
 	// Calculate hash of current aliveIPs
 	currentHash := calcAliveIPsHash(s.aliveIPs)
 
-	// If no changes, only emit when non-empty and refresh interval has elapsed.
+	// If no changes, only emit when non-empty (IPs or user connections) and
+	// refresh interval has elapsed.
 	if currentHash == t.lastAliveIPsHash {
-		if len(s.aliveIPs) == 0 || t.lastAliveFlushAt.IsZero() || now.Sub(t.lastAliveFlushAt) < refreshInterval {
+		if (len(s.aliveIPs) == 0 && len(s.userConns) == 0) || t.lastAliveFlushAt.IsZero() || now.Sub(t.lastAliveFlushAt) < refreshInterval {
 			return nil
 		}
 	}
@@ -439,4 +496,101 @@ func copyTrafficMap(src map[int][2]int64) map[int][2]int64 {
 		dst[k] = v
 	}
 	return dst
+}
+
+// ConnectionSnapshot is a complete, immutable kernel sample shared by HTTP and WS.
+// Version is a boot generation and monotonic sample counter, encoded as a string.
+type ConnectionSnapshot struct {
+	Version   string
+	Alive     map[int][]string
+	Online    map[int]int
+	UserConns map[int]int
+}
+
+func copyConnectionSnapshot(s *snapshot) ConnectionSnapshot {
+	out := ConnectionSnapshot{Version: s.version, Alive: make(map[int][]string, len(s.aliveIPs)), Online: make(map[int]int, len(s.online))}
+	for uid, ips := range s.aliveIPs {
+		out.Alive[uid] = make([]string, 0, len(ips))
+		for ip := range ips {
+			out.Alive[uid] = append(out.Alive[uid], ip)
+		}
+	}
+	for uid, count := range s.online {
+		out.Online[uid] = count
+	}
+	if s.userConns != nil {
+		out.UserConns = make(map[int]int, len(s.userConns))
+		for uid, count := range s.userConns {
+			out.UserConns[uid] = count
+		}
+	}
+	return out
+}
+
+// CurrentConnectionSnapshot always returns a full sample. HTTP must also carry
+// unchanged/empty IP sets so it can safely supersede an older WS report.
+func (t *Tracker) CurrentConnectionSnapshot() ConnectionSnapshot {
+	return copyConnectionSnapshot(t.live.Load())
+}
+
+func calcUserConnsHash(userConns map[int]int) string {
+	ids := make([]int, 0, len(userConns))
+	for uid := range userConns {
+		ids = append(ids, uid)
+	}
+	sort.Ints(ids)
+	h := sha256.New()
+	if userConns != nil {
+		h.Write([]byte("supported"))
+	}
+	for _, uid := range ids {
+		h.Write([]byte(strconv.Itoa(uid) + ":" + strconv.Itoa(userConns[uid]) + ";"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// FlushConnectionSnapshot emits changed IPs OR connection counts, plus periodic
+// refreshes. A nil Alive means unchanged; an empty non-nil map is a full drain.
+func (t *Tracker) FlushConnectionSnapshot() ConnectionSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.live.Load()
+	hash := calcUserConnsHash(s.userConns)
+	if hash != t.lastUserConnsHash {
+		t.lastAliveIPsHash = dirtyAliveIPsHash
+	}
+	alive := t.flushAliveIPsLocked(s)
+	if alive == nil {
+		return ConnectionSnapshot{}
+	}
+	t.lastUserConnsHash = hash
+	out := copyConnectionSnapshot(s)
+	out.Alive = alive
+	return out
+}
+
+// SetSnapshotEpoch seeds a tracker before startup from the authenticated panel
+// handshake. A new boot's samples outrank the old boot even after clock rollback.
+// Empty epochs preserve compatibility with panels without snapshot ordering.
+func (t *Tracker) SetSnapshotEpoch(epoch string) error {
+	if epoch != "" {
+		n, err := strconv.ParseUint(epoch, 10, 63)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != epoch {
+			return fmt.Errorf("invalid snapshot epoch %q", epoch)
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.snapshotEpoch = epoch
+	s := *t.live.Load()
+	s.version = t.formatSnapshotVersion(t.lastSnapshotVersion)
+	t.live.Store(&s)
+	return nil
+}
+
+func (t *Tracker) formatSnapshotVersion(version int64) string {
+	if t.snapshotEpoch != "" {
+		return t.snapshotEpoch + ":" + strconv.FormatInt(version, 10)
+	}
+	return strconv.FormatInt(version, 10)
 }

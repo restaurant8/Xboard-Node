@@ -489,6 +489,47 @@ resolve_download_url() {
     fi
 }
 
+verify_release_asset() {
+    local artifact="$1" staged="$2" source="$3"
+    local manifest="$TMP_DIR/SHA256SUMS" key="${XBOARD_RELEASE_PUBLIC_KEY:-/etc/xboard-node/release-public.pem}"
+    local expected actual bits
+    # Operators may still bring independently verified local packages.
+    if [[ "$source" == local && -z "${XBOARD_RELEASE_MANIFEST:-}" && -z "${XBOARD_RELEASE_PUBLIC_KEY:-}" && ! -e "$key" ]]; then
+        return
+    fi
+    if [[ ! -f "$manifest" ]]; then
+        if [[ -n "${XBOARD_RELEASE_MANIFEST:-}" ]]; then
+            cp "$XBOARD_RELEASE_MANIFEST" "$manifest"
+        else
+            resolve_download_url SHA256SUMS
+            curl -fsSL --max-time 60 "$DOWNLOAD_URL" -o "$manifest"
+        fi
+        if [[ -n "${XBOARD_RELEASE_PUBLIC_KEY:-}" || -e "$key" ]]; then
+            if [[ -n "${XBOARD_RELEASE_MANIFEST:-}" ]]; then
+                cp "$XBOARD_RELEASE_MANIFEST.sig" "$manifest.sig"
+            else
+                resolve_download_url SHA256SUMS.sig
+                curl -fsSL --max-time 60 "$DOWNLOAD_URL" -o "$manifest.sig"
+            fi
+            bits=$(openssl rsa -pubin -in "$key" -text -noout 2>/dev/null | sed -n 's/.*(\([0-9][0-9]*\) bit).*/\1/p')
+            if [[ ! "$bits" =~ ^[0-9]+$ ]] || (( bits < 2048 )); then
+                log_error "A trusted RSA key of at least 2048 bits is required"
+                exit 1
+            fi
+            openssl dgst -sha256 -verify "$key" -signature "$manifest.sig" "$manifest" || {
+                log_error "Release signature verification failed"
+                exit 1
+            }
+        fi
+    fi
+    expected=$(awk -v file="$artifact" 'NF == 2 { sub(/^.*\//,"",$2); sub(/\r$/,"",$2); if ($2 == file) print tolower($1) }' "$manifest")
+    actual=$(sha256sum "$staged")
+    if [[ ! "$expected" =~ ^[a-f0-9]{64}$ || "$expected" != "${actual%% *}" ]]; then
+        log_error "Missing or incorrect SHA256SUMS entry for $artifact"
+        exit 1
+    fi
+}
+
 stage_binary() {
     local staged="$TMP_DIR/xboard-node"
     local local_src
@@ -504,6 +545,7 @@ stage_binary() {
             exit 1
         fi
     fi
+    verify_release_asset "xboard-node-linux-${ARCH}" "$staged" "${local_src:+local}"
     chmod +x "$staged"
     if ! "$staged" -v >/dev/null 2>&1; then
         log_error "Downloaded binary failed version check"
@@ -536,6 +578,7 @@ stage_xbctl() {
             exit 1
         fi
     fi
+    verify_release_asset "xbctl-linux-${ARCH}" "$staged" "${local_src:+local}"
     chmod +x "$staged"
     if ! "$staged" version > /dev/null 2>&1; then
         log_error "Downloaded xbctl failed version check"

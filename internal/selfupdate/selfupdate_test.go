@@ -40,6 +40,16 @@ func TestFetchChecksums(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("XBOARD_RELEASE_PUBLIC_KEY", "")
+	t.Setenv("XBOARD_RELEASE_MANIFEST", "")
+	if remote, ok := fetchChecksums(srv.URL); !ok || remote["xbctl-linux-amd64"] != "def456" {
+		t.Fatal("standard release should work without configuring a signing key")
+	}
+	local := filepath.Join(t.TempDir(), "trusted-checksums")
+	if err := os.WriteFile(local, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XBOARD_RELEASE_MANIFEST", local)
 	sums, ok := fetchChecksums(srv.URL)
 	if !ok {
 		t.Fatal("expected checksums to be parsed")

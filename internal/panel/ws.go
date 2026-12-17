@@ -17,6 +17,8 @@ import (
 
 // WSEvent types
 const (
+	WSEventSyncSettings  = "sync.settings"
+	WSEventPullUsers     = "sync.users.pull"
 	WSEventSyncConfig    = "sync.config"
 	WSEventSyncUsers     = "sync.users"
 	WSEventSyncUserDelta = "sync.user.delta"
@@ -27,8 +29,14 @@ const (
 	WSEventNodeRestart   = "node.restart"   // panel → node/machine: restart process
 )
 
+const (
+	defaultWSReadTimeout  = 180 * time.Second
+	defaultWSCloseTimeout = 2 * time.Second
+)
+
 // WSEvent is a parsed data event delivered to the service layer.
 type WSEvent struct {
+	Settings    *BaseConfig
 	Type        string
 	Config      *NodeConfig
 	Users       []User
@@ -57,9 +65,10 @@ type wsMessage struct {
 
 // Payload structures for data events.
 type syncConfigPayload struct {
-	Config    NodeConfig `json:"config"`
-	Timestamp int64      `json:"timestamp"`
-	NodeID    int        `json:"node_id"`
+	BaseConfig *BaseConfig `json:"base_config"`
+	Config     NodeConfig  `json:"config"`
+	Timestamp  int64       `json:"timestamp"`
+	NodeID     int         `json:"node_id"`
 }
 
 type syncUsersPayload struct {
@@ -107,10 +116,28 @@ func (d *deviceIPList) UnmarshalJSON(data []byte) error {
 }
 
 // syncDevicesPayload carries global device state from panel.
+// PHP encodes an empty associative array as [] on older panels.
+type deviceUserMap map[int]deviceIPList
+
+func (m *deviceUserMap) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '[' {
+		var items []json.RawMessage
+		if err := json.Unmarshal(data, &items); err != nil {
+			return err
+		}
+		if len(items) > 0 {
+			return fmt.Errorf("expected keyed device map")
+		}
+		*m = make(deviceUserMap)
+		return nil
+	}
+	return json.Unmarshal(data, (*map[int]deviceIPList)(m))
+}
+
 type syncDevicesPayload struct {
-	Users     map[int]deviceIPList `json:"users"`
-	Timestamp int64                `json:"timestamp"`
-	NodeID    int                  `json:"node_id"`
+	Users     deviceUserMap `json:"users"`
+	Timestamp int64         `json:"timestamp"`
+	NodeID    int           `json:"node_id"`
 }
 
 // syncNodesPayload carries the updated node list for a machine.
@@ -148,6 +175,37 @@ type WSClient struct {
 	// goroutines (the connect loop vs. external Send* callers), so it is stored
 	// atomically to avoid a data race on the field itself.
 	writeCh atomic.Pointer[chan wsMessage]
+
+	// Optional timeout overrides for tests; zero uses defaultWSReadTimeout / defaultWSCloseTimeout.
+	readTimeout  time.Duration
+	closeTimeout time.Duration
+}
+
+func (w *WSClient) effectiveReadTimeout() time.Duration {
+	if w.readTimeout > 0 {
+		return w.readTimeout
+	}
+	return defaultWSReadTimeout
+}
+
+func (w *WSClient) effectiveCloseTimeout() time.Duration {
+	if w.closeTimeout > 0 {
+		return w.closeTimeout
+	}
+	return defaultWSCloseTimeout
+}
+
+func redactWSURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	redacted := *u
+	q := redacted.Query()
+	if q.Has("token") {
+		q.Set("token", "***")
+		redacted.RawQuery = q.Encode()
+	}
+	return redacted.String()
 }
 
 // NewWSClient creates a new WebSocket client.
@@ -236,12 +294,16 @@ func (w *WSClient) Run(ctx context.Context) {
 func (w *WSClient) connect(ctx context.Context) error {
 	u, err := url.Parse(w.wsURL)
 	if err != nil {
-		return fmt.Errorf("parse ws url: %w", err)
+		return fmt.Errorf("invalid websocket URL (%T)", err)
 	}
 	q := u.Query()
 	q.Set("token", w.token)
+	q.Set("users_pull", "1")
 	if w.cfg.MachineID > 0 {
 		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
+		if w.cfg.InstanceID != "" && w.cfg.InstanceID != "machine-"+strconv.Itoa(w.cfg.MachineID) {
+			q.Set("instance_id", w.cfg.InstanceID)
+		}
 	} else {
 		q.Set("node_id", strconv.Itoa(w.nodeID))
 		if w.cfg.InstanceID != "" {
@@ -250,14 +312,14 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "url", u.String())
+	nlog.Core().Debug("ws connecting", "url", redactWSURL(u))
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
 	}
 	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return fmt.Errorf("websocket dial failed (%T)", err)
 	}
 	defer conn.Close()
 
@@ -271,18 +333,32 @@ func (w *WSClient) connect(ctx context.Context) error {
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
-	conn.SetReadDeadline(time.Time{}) // clear; the read loop relies on server pings
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", string(firstMsg.Data))
+	readTimeout := w.effectiveReadTimeout()
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
+		if err == websocket.ErrCloseSent {
+			return nil
+		}
+		return err
+	})
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		return nil
+	})
+	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
 
 	if firstMsg.Event == "error" {
-		var errData struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
-			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
-		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		return fmt.Errorf("websocket authentication failed")
 	}
+
+	// writeCh decouples data collection from network I/O. Store it BEFORE
+	// advertising connected=true / notifying status callbacks so immediate
+	// sends triggered by reconnect handlers can enqueue safely.
+	writeCh := make(chan wsMessage, 16)
+	w.writeCh.Store(&writeCh)
+	defer w.writeCh.Store(nil)
 
 	if firstMsg.Event != "auth.success" {
 		// It might be a data event already (server pushed sync before auth.success)
@@ -300,16 +376,12 @@ func (w *WSClient) connect(ctx context.Context) error {
 	reportTicker := time.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
 
-	// writeCh decouples data collection from network I/O.
-	writeCh := make(chan wsMessage, 16)
-	w.writeCh.Store(&writeCh)
-	defer w.writeCh.Store(nil)
-
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 			var msg wsMessage
 			if err := conn.ReadJSON(&msg); err != nil {
 				select {
@@ -318,7 +390,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 				}
 				return
 			}
-			nlog.Core().Debug("ws recv", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws recv", "event", msg.Event, "bytes", len(msg.Data))
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
@@ -333,10 +405,17 @@ func (w *WSClient) connect(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			conn.WriteMessage(websocket.CloseMessage,
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			<-done
+			closeTimer := time.NewTimer(w.effectiveCloseTimeout())
+			select {
+			case <-done:
+				closeTimer.Stop()
+			case <-closeTimer.C:
+				_ = conn.Close()
+				<-done
+			}
 			return nil
 
 		case err := <-errCh:
@@ -360,7 +439,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws send", "event", msg.Event, "bytes", len(msg.Data))
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
 				return fmt.Errorf("write: %w", err)
@@ -378,7 +457,7 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	case "auth.success":
 		nlog.Core().Debug("ws auth confirmed")
 
-	case WSEventSyncConfig:
+	case WSEventSyncConfig, WSEventSyncSettings, WSEventPullUsers:
 		w.handleDataEvent(msg)
 
 	case WSEventSyncUsers:
@@ -412,7 +491,7 @@ func (w *WSClient) handleUpgrade(msg wsMessage) {
 	var cmd selfupdate.Command
 	if len(msg.Data) > 0 {
 		if err := json.Unmarshal(msg.Data, &cmd); err != nil {
-			nlog.Core().Warn("ws: cannot decode upgrade payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode upgrade payload", "error_type", fmt.Sprintf("%T", err))
 			return
 		}
 	}
@@ -429,7 +508,7 @@ func (w *WSClient) handleRestart(msg wsMessage) {
 	}
 	if len(msg.Data) > 0 {
 		if err := json.Unmarshal(msg.Data, &cmd); err != nil {
-			nlog.Core().Warn("ws: cannot decode restart payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode restart payload", "error_type", fmt.Sprintf("%T", err))
 			return
 		}
 	}
@@ -451,16 +530,32 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	}
 
 	switch msg.Event {
+	case WSEventSyncSettings, WSEventPullUsers:
+		var p struct {
+			NodeID   int         `json:"node_id"`
+			Settings *BaseConfig `json:"base_config"`
+		}
+		if msg.Event != WSEventPullUsers || (len(msg.Data) > 0 && string(msg.Data) != "[]") {
+			if err := json.Unmarshal(msg.Data, &p); err != nil {
+				nlog.Core().Warn("invalid ws refresh event", "event", msg.Event)
+				return
+			}
+		}
+		event.NodeID = p.NodeID
+		event.Settings = p.Settings
 	case WSEventSyncConfig:
 		nlog.Core().Debug("ws sync config event received")
 		var p syncConfigPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode config payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode config payload", "error_type", fmt.Sprintf("%T", err))
 			return
 		}
 		if p.Config.Protocol == "" {
 			nlog.Core().Warn("ws: config payload missing protocol")
 			return
+		}
+		if p.BaseConfig != nil {
+			p.Config.BaseConfig = *p.BaseConfig
 		}
 		event.Config = &p.Config
 		if p.NodeID > 0 {
@@ -473,11 +568,11 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		nlog.Core().Debug("ws sync users event received")
 		var p syncUsersPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode users payload", "error_type", fmt.Sprintf("%T", err))
 			return
 		}
-		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: users payload empty")
+		if p.Users == nil {
+			nlog.Core().Warn("ws: users payload missing")
 			return
 		}
 		event.Users = p.Users
@@ -487,7 +582,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		nlog.Core().Debug("ws sync user delta event received")
 		var p syncUserDeltaPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode user delta payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode user delta payload", "error_type", fmt.Sprintf("%T", err))
 			return
 		}
 		if p.Action == "" {
@@ -511,7 +606,10 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		// weak typing would instead wrap such an object into a single-element slice
 		// and fail with "expected string, got map".
 		if err := json.Unmarshal(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode devices payload", "error_type", fmt.Sprintf("%T", err))
+			return
+		}
+		if p.Users == nil {
 			return
 		}
 		event.DeviceUsers = make(map[int][]string, len(p.Users))
@@ -524,7 +622,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
 		var p syncNodesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode nodes payload", "error_type", fmt.Sprintf("%T", err))
 			return
 		}
 		event.Nodes = p.Nodes
@@ -533,22 +631,46 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	w.onEvent(event)
 }
 
-// SendDeviceReport sends local device snapshot to panel via WS.
+// SendDeviceReport sends local device snapshot (and optional per-user active
+// TCP+UDP connection counts) to panel via WS.
 // Returns false if WS is disconnected or the outbound write queue is full.
-func (w *WSClient) SendDeviceReport(devices map[int][]string) bool {
-	return w.SendDeviceReportForNode(0, devices)
+func (w *WSClient) SendDeviceReport(devices map[int][]string, userConns map[int]int, snapshotVersion ...string) bool {
+	return w.SendDeviceReportForNode(0, devices, userConns, snapshotVersion...)
 }
 
 // SendDeviceReportForNode sends a device report tagged with a specific node_id.
 // nodeID == 0 omits the field (legacy single-node mode).
-func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) bool {
+func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string, userConns map[int]int, snapshotVersion ...string) bool {
 	if !w.connected.Load() {
 		return false
 	}
 
+	hasVersion := len(snapshotVersion) > 0 && snapshotVersion[0] != ""
+
 	var payload interface{}
-	if nodeID > 0 {
-		payload = map[string]interface{}{"node_id": nodeID, "devices": devices}
+	if nodeID > 0 || userConns != nil || hasVersion {
+		if devices == nil {
+			devices = map[int][]string{}
+		}
+		wrapped := map[string]interface{}{
+			"devices": devices,
+		}
+		if nodeID > 0 {
+			wrapped["node_id"] = nodeID
+		}
+		if hasVersion {
+			wrapped["snapshot_version"] = snapshotVersion[0]
+		}
+		if userConns != nil {
+			uc := make(map[string]int, len(userConns))
+			for uid, count := range userConns {
+				if count > 0 {
+					uc[strconv.Itoa(uid)] = count
+				}
+			}
+			wrapped["user_conns"] = uc
+		}
+		payload = wrapped
 	} else {
 		payload = devices
 	}

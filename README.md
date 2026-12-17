@@ -33,6 +33,9 @@ docker compose up -d
 
 ### Installer (Linux systemd)
 
+No signing key setup is needed for standard releases. The installer
+checks the downloaded files against the release's SHA256SUMS.
+
 New node:
 
 ```bash
@@ -214,8 +217,47 @@ git tag -a v1.0.4 -m "v1.0.4"
 git push origin v1.0.4
 ```
 
-Push to `main` runs checks/builds, but release publishing should be driven by
-version tags.
+Stable version tags and automatic patch releases on the main branches publish
+Docker images after the binary release succeeds. Pull requests run checks only.
+The development branch publishes a nightly prerelease.
+
+### Release verification and migration
+
+The installer, CLI and node updater require a matching `SHA256SUMS` manifest
+before executing a downloaded program. The workflow generates the manifest from
+the four release assets. Checksums alone detect corruption, but cannot establish
+who published the files.
+
+Standard releases and the panel's one-click upgrades work without a
+signing key. Operators who want signature verification can set the
+`NODE_RELEASE_SIGNING_KEY` Actions secret to an RSA private key (PEM,
+at least 2048 bits). The workflow then publishes `SHA256SUMS.sig`
+alongside the manifest. Distribute the matching PEM public key through
+an independent channel. Setting `XBOARD_RELEASE_PUBLIC_KEY` or installing
+`/etc/xboard-node/release-public.pem` opts into strict signature checks.
+A configured key requires a matching signature for every update.
+
+For older builds without checksums, set `XBOARD_RELEASE_MANIFEST` to
+an independently verified local manifest. With a public key configured,
+also supply the sibling `.sig` file. Use only trusted local binaries.
+
+## Node health and billing recovery
+
+On the configured health port, `/healthz` reports process liveness and
+`/readyz` returns HTTP 503 until all configured services and discovered
+machine children are ready. A confirmed empty user set can be ready with the
+kernel idle. Nodes advertise `users_pull=1` on WebSocket connections so
+large lists can be fetched over HTTP without a conditional request.
+
+Keep `kernel.config_dir` writable and persistent. Unacknowledged billing
+packets in `.pending-traffic` contain the original report ID, Unix timestamp
+in seconds and per-user byte totals. The node retries these packets with a
+fresh device snapshot. Confirmed files are removed. Older packets are retained
+with an `.expired` suffix after seven days for manual review. Reconcile them
+against panel records before making any adjustments. Monitor storage errors
+and restrict access to the directory. Pending traffic since the previous
+report is sampled again during graceful shutdown. An abrupt process kill
+can still lose bytes that have not yet been recorded.
 
 ## Traffic Diagnostics
 
@@ -226,7 +268,10 @@ The node reads these settings from the panel handshake:
 
 When diagnostic mode is enabled, the sing-box kernel records per-user
 destination details and sends them in `traffic_stats` with the normal traffic
-report. Legacy nodes that do not send `traffic_stats` remain compatible.
+report. The node refreshes active diagnostic settings every five minutes and
+stops diagnostic collection after ten minutes without confirmation. When the
+mode becomes privacy or off, queued diagnostic details are discarded while
+billing totals remain available for retries. Legacy nodes that do not send `traffic_stats` remain compatible.
 
 ## Configuration
 
@@ -261,3 +306,50 @@ tuning at the next reboot.
 ## License
 
 MPL-2.0.
+
+## Device/connection snapshot ordering & compatibility
+
+Upgrade the panel (including its WS worker) before upgrading nodes. New nodes
+register a boot session during the authenticated handshake and send complete
+HTTP/WS device and connection samples with the same `snapshot_version` string.
+Boot generations survive clock rollback; sampling versions prevent a delayed
+HTTP report from restoring connections after a newer WS drain. Connection-count
+changes also trigger WS reports. Traffic accounting retains its separate report
+ID and retry behavior.
+
+### Minimum panel compatibility for WebSocket `report.devices`
+
+- **Single-node WS wrapped payload**: When WebSocket is enabled, single-node
+  `report.devices` messages carrying `user_conns` or a non-empty
+  `snapshot_version` are encoded in the wrapped object format
+  (`{"devices": {...}, "user_conns": {...}, "snapshot_version": "..."}`) rather
+  than the legacy flat `{user_id: [ips]}` map. Any deployment with WebSocket
+  enabled **must** run a panel (and WS worker) version that supports wrapped
+  `report.devices` payloads (`devices`, `user_conns`, and `snapshot_version`).
+- **Legacy panels**: Panels without boot-generation support remain usable over
+  REST-only reporting (or with WS disabled). Old nodes remain accepted by the
+  new panel until their instance starts sending versioned samples; full ordering
+  requires both upgrades. Downgrading a node after that point requires clearing
+  only that instance's panel snapshot watermark after stopping the newer
+  process. See the panel's `docs/node-snapshot-ordering.md` for metadata and
+  rollout notes. No database migration is required.
+
+### `device_limit=1` behavior on Xray (strict reject-new mode)
+
+Xray's `LimitDispatcher` enforces `device_limit` strictly across both TCP and
+UDP sessions without proactively evicting existing active sessions. When all
+device slots for a user are occupied, connections from any new source IP are
+rejected until at least one existing source IP drains all of its active
+sessions.
+
+- **Mobile network switching (Wi-Fi ↔ 4G/5G) and dual-stack (IPv4 + IPv6)**:
+  With `device_limit=1`, switching networks (changing egress IP while previous
+  sockets remain half-open) or opening simultaneous IPv4 and IPv6 sessions from
+  the same device will trigger rejections until the old IP's sessions close or
+  reach Xray's idle timeout (`connIdle`, default `300s` in xray-core).
+- **Recommended configuration**: Prefer `device_limit >= 2` for mobile or
+  dual-stack users so a single device can roam across networks or use IPv4/IPv6
+  concurrently. If `device_limit=1` is required, consider lowering Xray's
+  `policy.levels.0.connIdle` via `kernel.custom_config` and tuning client
+  keepalive / idle teardown so stale half-open sessions release their slot
+  promptly.

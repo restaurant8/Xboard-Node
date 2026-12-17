@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -58,6 +59,12 @@ type Service struct {
 	pushInterval     int // seconds
 	pullInterval     int // seconds
 	trafficStatsMode string
+	diagnosticUntil  time.Time
+	appliedTLS       kernel.TLSCert
+	certRetryAt      time.Time
+	certRetryDelay   time.Duration
+	revision         uint64
+	ready            atomic.Bool
 
 	lastUserHash   string     // hash of user list for change detection
 	lastConfigHash string     // hash of full config for change detection
@@ -78,6 +85,10 @@ type Service struct {
 	retryTraffic  map[int][2]int64
 	retryStats    []report.TrafficStat
 	retryReportID string
+	retryRecordAt int64
+	pushCancel    context.CancelFunc
+	pushDone      chan struct{}
+	backlog       []billingPacket
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
 
@@ -100,7 +111,7 @@ type pullResult struct {
 	users                []model.UserSpec
 	configHash           string
 	userHash             string
-	certChanged          bool
+	revision             uint64
 	trafficStatsMode     string
 	trafficStatsInterval int
 }
@@ -172,6 +183,11 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	st := limiter.NewSpeedTracker(l)
 
 	trk := tracker.New()
+	if lifecycle, ok := k.(interface {
+		SetTrafficHandoff(func(map[int][2]int64), func())
+	}); ok {
+		lifecycle.SetTrafficHandoff(trk.RestoreTraffic, trk.ResetTrafficBaseline)
+	}
 	trk.SetIntervalSeconds(cfg.Node.TrackInterval)
 
 	return &Service{
@@ -200,7 +216,7 @@ func (s *Service) nextReportIDLocked() string {
 
 func (s *Service) takeTrafficReport() (map[int][2]int64, string, bool) {
 	s.reportMu.Lock()
-	if len(s.retryTraffic) > 0 {
+	if s.retryReportID != "" {
 		traffic := cloneTraffic(s.retryTraffic)
 		reportID := s.retryReportID
 		s.reportMu.Unlock()
@@ -236,6 +252,11 @@ func (s *Service) rememberFailedTraffic(reportID string, traffic map[int][2]int6
 		return
 	}
 
+	s.reserveReportLocked(reportID, time.Now().Unix(), traffic, stats)
+}
+
+func (s *Service) reserveReportLocked(reportID string, at int64, traffic map[int][2]int64, stats []report.TrafficStat) {
+	s.retryRecordAt = at
 	s.retryTraffic = cloneTraffic(traffic)
 	s.retryStats = cloneTrafficStats(stats)
 	s.retryReportID = reportID
@@ -248,10 +269,15 @@ func (s *Service) clearRetryTraffic(reportID string, retrying bool) {
 
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
+	s.clearRetryLocked(reportID)
+}
+
+func (s *Service) clearRetryLocked(reportID string) {
 	if s.retryReportID == reportID {
 		s.retryTraffic = nil
 		s.retryStats = nil
 		s.retryReportID = ""
+		s.retryRecordAt = 0
 	}
 }
 
@@ -370,12 +396,58 @@ func (s *Service) applyTrafficStatsSettings(mode string) {
 		return
 	}
 	next := normalizeTrafficStatsMode(mode)
+	if next == trafficStatsModeDiagnostic {
+		s.diagnosticUntil = time.Now().Add(10 * time.Minute)
+	}
 	if next == s.trafficStatsMode {
 		return
+	}
+	if next != trafficStatsModeDiagnostic {
+		if s.pushCancel != nil {
+			s.pushCancel()
+		}
+		s.reportMu.Lock()
+		s.retryStats = nil
+		if len(s.retryTraffic) == 0 {
+			s.retryReportID = ""
+			s.retryRecordAt = 0
+		}
+		s.reportMu.Unlock()
 	}
 	s.trafficStatsMode = next
 	s.kernel.SetTrafficStatsEnabled(next == trafficStatsModeDiagnostic)
 	nlog.Core().Info("traffic stats mode updated", "mode", next)
+}
+
+func (s *Service) Ready() bool { return s.ready.Load() }
+
+func (s *Service) expireDiagnosticConsent(now time.Time) {
+	if s.trafficStatsMode == trafficStatsModeDiagnostic && !now.Before(s.diagnosticUntil) {
+		s.applyTrafficStatsSettings(trafficStatsModeOff)
+	}
+}
+
+func (s *Service) maintainLocalState(ctx context.Context, now time.Time) {
+	s.expireDiagnosticConsent(now)
+	if s.lastConfig == nil || len(s.lastUsers) == 0 {
+		return
+	}
+	tls := s.cert.TLSCert()
+	matches := func() bool {
+		return bytes.Equal(s.appliedTLS.CertPEM, tls.CertPEM) && bytes.Equal(s.appliedTLS.KeyPEM, tls.KeyPEM)
+	}
+	if !matches() {
+		if now.Before(s.certRetryAt) {
+			return
+		}
+		s.applyChanges(ctx, true, false)
+		if !matches() {
+			s.certRetryDelay = min(15*time.Minute, max(time.Minute, 2*s.certRetryDelay))
+			s.certRetryAt = now.Add(s.certRetryDelay)
+			return
+		}
+	}
+	s.certRetryAt, s.certRetryDelay = time.Time{}, 0
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -389,7 +461,10 @@ func (s *Service) Run(ctx context.Context) error {
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
 	}
-	defer s.kernel.Stop()
+	defer s.ready.Store(false)
+	if s.sink.SupportsReporting() {
+		s.restoreReports()
+	}
 
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
@@ -404,6 +479,10 @@ func (s *Service) Run(ctx context.Context) error {
 	// if it's still available.
 	wsDiscoveryTicker := time.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
 
+	maintenance := time.NewTicker(30 * time.Second)
+	defer maintenance.Stop()
+	reconcile := time.NewTicker(5 * time.Minute)
+	defer reconcile.Stop()
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
 	defer pullTicker.Stop()
@@ -413,8 +492,14 @@ func (s *Service) Run(ctx context.Context) error {
 	s.startWSClient(ctx)
 
 	for {
+		s.ready.Store(s.lastConfig != nil && s.lastUserHash != "" && (len(s.lastUsers) == 0 || s.kernel.IsRunning()))
 		select {
 		case <-ctx.Done():
+			s.ready.Store(false)
+			if s.pushCancel != nil {
+				s.pushCancel()
+			}
+			s.stopKernel()
 			s.pushReportSync()
 			return nil
 
@@ -427,13 +512,19 @@ func (s *Service) Run(ctx context.Context) error {
 		case <-deviceReportTicker.C:
 			s.reportDevices()
 
+		case now := <-maintenance.C:
+			s.maintainLocalState(ctx, now)
+		case <-reconcile.C:
+			// Refresh a long-lived WS session and diagnostic consent even if
+			// no config events arrive or a panel returns a cached response.
+			if (s.wsClient != nil && s.wsClient.IsConnected()) || s.trafficStatsMode == trafficStatsModeDiagnostic {
+				s.wsResyncPending.Store(true)
+				s.pullViaAPIAsync(ctx)
+			}
 		case <-pullTicker.C:
-			// When WebSocket is connected, skip REST polling entirely.
-			// Config/user updates arrive via WS push.
-			if s.wsClient != nil && s.wsClient.IsConnected() {
+			if s.wsClient != nil && s.wsClient.IsConnected() && !s.wsResyncPending.Load() && s.emptyUserSyncStreak == 0 {
 				continue
 			}
-			nlog.Core().Debug("polling from API (ws not connected)")
 			s.pullViaAPIAsync(ctx)
 
 		case result := <-s.pullResults:
@@ -464,6 +555,10 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return err
 	}
 
+	if err := s.tracker.SetSnapshotEpoch(bootstrap.SnapshotEpoch); err != nil {
+		return err
+	}
+
 	if s.cfg.Node.PushInterval == 0 && bootstrap.PushInterval > 0 {
 		s.pushInterval = bootstrap.PushInterval
 	} else {
@@ -473,8 +568,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		s.pushInterval = 60
 	}
 
-	s.trafficStatsMode = normalizeTrafficStatsMode(bootstrap.TrafficStatsMode)
-	s.kernel.SetTrafficStatsEnabled(s.trafficStatsMode == trafficStatsModeDiagnostic)
+	s.applyTrafficStatsSettings(normalizeTrafficStatsMode(bootstrap.TrafficStatsMode))
 
 	if s.cfg.Node.PullInterval == 0 && bootstrap.PullInterval > 0 {
 		s.pullInterval = bootstrap.PullInterval
@@ -622,8 +716,14 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	} else if state.HasTrafficStatsSettings {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, TrafficStatsMode: state.TrafficStatsMode, TrafficStatsInterval: state.TrafficStatsInterval})
 	}
-	if state.HasUsers {
+	if state.ExplicitClear {
+		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: s.lastUsers})
+	} else if state.HasUsers {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUsers, Users: state.Users})
+		if s.emptyUserSyncStreak > 0 || s.wsResyncPending.Load() {
+			// A deferred full clear cannot serve as a baseline for subsequent adds.
+			s.machineMailbox.UpdateBaseline(s.lastUsers)
+		}
 	}
 	if state.HasDevices {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
@@ -634,9 +734,8 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 }
 
 func (s *Service) requestWSResync(ctx context.Context, reason string) {
-	if !s.wsResyncPending.CompareAndSwap(false, true) {
-		return
-	}
+	s.revision++
+	s.wsResyncPending.Store(true)
 	if s.nodeLog != nil {
 		s.nodeLog.Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
 	} else {
@@ -658,7 +757,8 @@ func (s *Service) wsMetrics() map[string]interface{} {
 // - On reconnect: clear disconnect timestamp, REST poll to catch missed events.
 func (s *Service) handleWSStatus(ctx context.Context, status controlplane.StatusChange) {
 	if status.NeedsResync {
-		s.requestWSResync(ctx, "drop_detected")
+		s.revision++
+		s.wsResyncPending.Store(true)
 	}
 	if status.Connected {
 		s.metricsMu.Lock()
@@ -670,8 +770,15 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		} else {
 			nlog.Core().Info("ws connected")
 		}
+		// Mark snapshot dirty and immediately push device/connection state so
+		// the panel recovers fresh node state right after WS reconnection.
+		if s.tracker != nil {
+			s.tracker.MarkAliveDirty()
+		}
+		s.sendDeviceBatch()
 		// After reconnect, proactively pull once to ensure we haven't missed
 		// any updates during the disconnection window.
+		s.wsResyncPending.Store(true)
 		s.pullViaAPIAsync(ctx)
 	} else {
 		s.metricsMu.Lock()
@@ -749,7 +856,12 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
+	if event.Type != controlplane.EventSyncDevices {
+		s.revision++
+	}
 	switch event.Type {
+	case controlplane.EventPullUsers:
+		s.requestWSResync(ctx, "panel_requested_full_users")
 	case controlplane.EventSyncConfig:
 		s.applyTrafficStatsSettings(event.TrafficStatsMode)
 		if event.Config == nil {
@@ -779,6 +891,9 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if event.Users == nil {
 			return
 		}
+		if len(event.Users) > 0 {
+			s.emptyUserSyncStreak = 0
+		}
 		newHash := computeUserHash(event.Users)
 		if newHash == s.lastUserHash {
 			return
@@ -795,6 +910,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
 		}
+		s.emptyUserSyncStreak = 0
 		s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
 
 	case controlplane.EventSyncDevices:
@@ -811,7 +927,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 // pullViaAPIAsync fetches config/users from the panel API in a background
 // goroutine and sends the result to pullResults for the main goroutine to apply.
 func (s *Service) pullViaAPIAsync(ctx context.Context) {
-	if !s.source.SupportsPolling() {
+	if s.source == nil || !s.source.SupportsPolling() {
 		return
 	}
 	if !s.pullActive.CompareAndSwap(false, true) {
@@ -825,25 +941,29 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}
 
 	currentConfigHash := s.lastConfigHash
-	certChanged := s.cert.CertRenewed()
+	revision := s.revision
+	force := s.wsResyncPending.Load() || s.emptyUserSyncStreak > 0
 
 	go func() {
-		defer s.pullActive.Store(false)
+		if reset, ok := s.source.(interface{ ResetETags() }); ok && force {
+			reset.ResetETags()
+		}
 		snapshot, err := s.source.Poll(ctx)
 		if err != nil {
+			s.pullActive.Store(false)
 			nlog.Core().Error("poll control plane failed", "error", err)
 			s.pullBackoff.onFailure()
 			return
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{revision: revision}
 		if snapshot.Config != nil {
 			result.trafficStatsMode = snapshot.TrafficStatsMode
 			result.trafficStatsInterval = snapshot.TrafficStatsInterval
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
-			if result.configHash == currentConfigHash && !certChanged {
+			if result.configHash == currentConfigHash {
 				result.config = nil
 			}
 		}
@@ -861,19 +981,22 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 
 // applyPullResult processes the result of an async pullViaAPI on the main goroutine.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
+	s.pullActive.Store(false)
+	if result.revision != s.revision {
+		// A newer WS event overtook this request. Do not reinstate stale users or diagnostics.
+		s.wsResyncPending.Store(true)
+		s.pullViaAPIAsync(ctx)
+		return
+	}
 	s.wsResyncPending.Store(false)
 	configChanged := false
 
 	s.applyTrafficStatsSettings(result.trafficStatsMode)
 
-	if result.certChanged {
-		nlog.Core().Info("certificate renewed, kernel restart needed")
-		configChanged = true
-	}
-
 	if result.config != nil {
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
+			s.wsResyncPending.Store(true)
 			result.config = nil
 		} else {
 			configChanged = true
@@ -893,6 +1016,9 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if result.users != nil {
+		if len(result.users) > 0 {
+			s.emptyUserSyncStreak = 0
+		}
 		usersChanged := result.userHash != s.lastUserHash
 
 		if usersChanged && !configChanged {
@@ -913,6 +1039,9 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	if configChanged {
 		s.applyChanges(ctx, true, false)
+	}
+	if result.users != nil && s.machineMailbox != nil {
+		s.machineMailbox.UpdateBaseline(s.lastUsers)
 	}
 }
 
@@ -946,6 +1075,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 }
 
 func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
+	s.wsResyncPending.Store(true)
 	if users == nil {
 		users = []model.UserSpec{}
 	}
@@ -960,11 +1090,16 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
+	tls := s.cert.TLSCert()
+	if err := s.kernel.Start(nc, users, tls); err != nil {
 		nlog.Core().Error("failed to start kernel", "error", err)
 		return false
 	}
 
+	s.appliedTLS = tls
+	if s.tracker != nil {
+		s.tracker.ResetTrafficBaseline()
+	}
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
 
@@ -1066,6 +1201,14 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return
 	}
 
+	if _, ok := s.kernel.(trafficCollector); ok && len(users) == 0 {
+		s.stopKernel()
+		s.appliedState.Users = nil
+		return
+	}
+	if s.tracker != nil {
+		s.trackAndEnforce(ctx)
+	}
 	added, removed, err := s.kernel.UpdateUsers(users)
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
@@ -1076,6 +1219,13 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	}
 	if newHash != "" {
 		s.lastUserHash = newHash
+	}
+	if !s.kernel.IsRunning() {
+		s.clearTrackedConnections()
+	}
+	s.appliedState.Users = users
+	if removed > 0 && s.tracker != nil {
+		s.trackAndEnforce(ctx)
 	}
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
@@ -1107,12 +1257,15 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
+		replacements := make(map[int]string, len(deltaUsers))
 		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
-					break
-				}
+			replacements[delta.ID] = delta.UUID
+		}
+		for _, old := range s.lastUsers {
+			if uuid, ok := replacements[old.ID]; ok && uuid != old.UUID {
+				// Rotate the only user without stopping the inbound between operations.
+				s.applyUserUpdate(ctx, merged, "")
+				return
 			}
 		}
 
@@ -1126,6 +1279,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				return
 			}
 		}
+		s.appliedState.Users = merged
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
@@ -1141,7 +1295,15 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
+		if s.tracker != nil {
+			s.trackAndEnforce(ctx)
+		}
 		prevUsers, prevHash := s.prepareUserState(filtered)
+		if _, ok := s.kernel.(trafficCollector); ok && len(filtered) == 0 {
+			s.stopKernel()
+			s.appliedState.Users = nil
+			return
+		}
 		removed, err := s.kernel.RemoveUsers(deltaUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
@@ -1150,6 +1312,13 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				s.restoreUserState(prevUsers, prevHash)
 				return
 			}
+		}
+		if !s.kernel.IsRunning() {
+			s.clearTrackedConnections()
+		}
+		s.appliedState.Users = filtered
+		if s.tracker != nil {
+			s.trackAndEnforce(ctx)
 		}
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
@@ -1215,7 +1384,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 
 	if s.lastConfig == nil || len(s.lastUsers) == 0 {
 		if len(s.lastUsers) == 0 {
-			s.kernel.Stop()
+			s.stopKernel()
 			s.appliedState.Users = nil
 		}
 		return
@@ -1223,24 +1392,65 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
-	if configChanged && s.kernel.IsRunning() {
-		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
-			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
-			s.startKernel(s.lastConfig, s.lastUsers)
-		} else {
+	if s.kernel.IsRunning() {
+		if s.tracker != nil {
+			s.trackAndEnforce(ctx)
+		}
+		tls := s.cert.TLSCert()
+		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, tls); err == nil {
+			s.appliedTLS = tls
 			s.appliedState.Config = s.lastConfig
 			s.appliedState.Users = s.lastUsers
 			if s.nodeLog != nil {
 				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 			}
+			return
+		} else {
+			nlog.Core().Warn("reload failed, restarting", "error", err)
 		}
-	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
+	}
+	if !s.startKernel(s.lastConfig, s.lastUsers) {
+		s.metricsMu.Lock()
+		s.lastConfig = s.appliedState.Config
+		s.metricsMu.Unlock()
+		s.lastConfigHash = ""
+		s.restoreUserState(s.appliedState.Users, computeUserHash(s.appliedState.Users))
+	}
+}
+
+type trafficCollector interface{ StopAndCollect() map[int][2]int64 }
+
+func (s *Service) stopKernel() {
+	if collector, ok := s.kernel.(trafficCollector); ok && s.kernel.IsRunning() {
+		traffic := collector.StopAndCollect()
+		if s.tracker != nil {
+			s.tracker.ProcessWithUserConns(traffic, map[int]map[string]bool{}, map[int]int{}, 0)
+		}
+	} else {
+		if s.tracker != nil && s.kernel.IsRunning() {
+			s.trackAndEnforce(context.Background())
+		}
+		s.kernel.Stop()
+	}
+	s.clearTrackedConnections()
+	if s.tracker != nil {
+		s.tracker.ResetTrafficBaseline()
+	}
+}
+
+func (s *Service) clearTrackedConnections() {
+	if s.tracker == nil {
+		return
+	}
+	sample := s.tracker.CurrentConnectionSnapshot()
+	if sample.UserConns == nil || len(sample.Alive) > 0 || len(sample.UserConns) > 0 || s.tracker.ActiveConnections() > 0 {
+		s.tracker.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
 	}
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {
 	if !s.kernel.IsRunning() {
+		s.clearTrackedConnections()
 		return
 	}
 
@@ -1278,77 +1488,109 @@ func (s *Service) pushReportAsync() {
 		return
 	}
 
-	traffic, reportID, retrying := s.takeTrafficReport()
-	aliveIPs := s.tracker.FlushAliveIPs()
-	online := s.tracker.CurrentOnline()
-	userConns := s.tracker.CurrentUserConns()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
-	metrics["kernel_status"] = s.kernel.IsRunning()
-	trafficStats := s.takeTrafficStats(retrying, traffic, time.Now())
-	if reportID == "" && len(trafficStats) > 0 {
-		s.reportMu.Lock()
-		reportID = s.nextReportIDLocked()
-		s.reportMu.Unlock()
-	}
-
+	s.expireDiagnosticConsent(time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	s.pushCancel = cancel
+	done := make(chan struct{})
+	s.pushDone = done
+	payload := s.prepareReport(ctx)
 	go func() {
+		defer close(done)
+		defer cancel()
 		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{ReportID: reportID, Traffic: traffic, TrafficStats: trafficStats, Alive: aliveIPs, Online: online, UserConns: userConns, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 || len(trafficStats) > 0 {
-				s.rememberFailedTraffic(reportID, traffic, trafficStats, retrying)
-			}
-			if aliveIPs != nil {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
+		if !s.sendReport(payload) {
 			s.pushBackoff.onFailure()
 			return
 		}
-		s.clearRetryTraffic(reportID, retrying)
 		s.pushBackoff.onSuccess()
-		nlog.ReportPushed(len(traffic), len(online))
 	}()
 }
 
-// pushReportSync is used only during shutdown to ensure final data is sent.
+func (s *Service) prepareReport(ctx context.Context) controlplane.ReportPayload {
+	now := time.Now()
+	s.activateReport(now)
+	traffic, id, retrying := s.takeTrafficReport()
+	stats := s.takeTrafficStats(retrying, traffic, now)
+	if id == "" && len(stats) > 0 {
+		s.reportMu.Lock()
+		id = s.nextReportIDLocked()
+		s.reportMu.Unlock()
+	}
+	recordAt := now.Unix()
+	if retrying {
+		s.reportMu.Lock()
+		recordAt = s.retryRecordAt
+		s.reportMu.Unlock()
+	} else if id != "" {
+		// Reserve the report before starting network I/O. The main loop can
+		// now revoke unsent diagnostics even while a send is in progress.
+		s.reportMu.Lock()
+		s.reserveReportLocked(id, recordAt, traffic, stats)
+		s.reportMu.Unlock()
+		s.persistReport(billingPacket{id, recordAt, traffic})
+	}
+	sample := s.tracker.CurrentConnectionSnapshot()
+	status := monitor.Collect()
+	metrics := s.buildMetrics(status)
+	metrics["kernel_status"] = s.kernel.IsRunning()
+	return controlplane.ReportPayload{
+		Context: ctx, RecordAt: recordAt, ReportID: id, SnapshotVersion: sample.Version,
+		Traffic: traffic, TrafficStats: stats, Alive: sample.Alive, Online: sample.Online, UserConns: sample.UserConns,
+		CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics,
+	}
+}
+
+func (s *Service) sendReport(payload controlplane.ReportPayload) bool {
+	if err := s.sink.Report(payload); err != nil {
+		nlog.Core().Warn("failed to push report", "error", err)
+		return false
+	}
+	s.clearRetryTraffic(payload.ReportID, true)
+	if len(payload.Traffic) > 0 {
+		s.removeReport(payload.ReportID)
+	}
+	nlog.ReportPushed(len(payload.Traffic), len(payload.Online))
+	return true
+}
+
 func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-
-	for attempt := 0; attempt < 2; attempt++ {
-		traffic, reportID, retrying := s.takeTrafficReport()
-		aliveIPs := s.tracker.FlushAliveIPs()
-		online := s.tracker.CurrentOnline()
-		userConns := s.tracker.CurrentUserConns()
-		status := monitor.Collect()
-		metrics := s.buildMetrics(status)
-		metrics["kernel_status"] = s.kernel.IsRunning()
-		trafficStats := s.takeTrafficStats(retrying, traffic, time.Now())
-		if reportID == "" && len(trafficStats) > 0 {
-			s.reportMu.Lock()
-			reportID = s.nextReportIDLocked()
-			s.reportMu.Unlock()
-		}
-
-		if len(traffic) == 0 && len(aliveIPs) == 0 && len(online) == 0 && len(userConns) == 0 && len(metrics) == 0 {
+	s.expireDiagnosticConsent(time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if s.pushCancel != nil {
+		s.pushCancel()
+	}
+	if s.pushDone != nil {
+		select {
+		case <-s.pushDone:
+		case <-ctx.Done():
+			s.saveTail()
 			return
 		}
-
-		if err := s.sink.Report(controlplane.ReportPayload{ReportID: reportID, Traffic: traffic, TrafficStats: trafficStats, Alive: aliveIPs, Online: online, UserConns: userConns, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-			nlog.Core().Warn("failed to push final report", "error", err)
-			if len(traffic) > 0 || len(trafficStats) > 0 {
-				s.rememberFailedTraffic(reportID, traffic, trafficStats, retrying)
-			}
-			if aliveIPs != nil {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
+	}
+	// Preserve the tail separately if an older packet is already pending.
+	// Each retry uses the latest (cleared) connection snapshot.
+	s.reportMu.Lock()
+	pending := s.retryReportID != "" || len(s.backlog) > 0
+	s.reportMu.Unlock()
+	if pending {
+		s.saveTail()
+	}
+	for ctx.Err() == nil {
+		payload := s.prepareReport(ctx)
+		if !s.sendReport(payload) {
 			return
 		}
-
-		s.clearRetryTraffic(reportID, retrying)
-		if !retrying {
+		// Archiving the remaining expired records must not produce an extra
+		// status-only send after a successful final report.
+		s.activateReport(time.Now())
+		s.reportMu.Lock()
+		more := s.retryReportID != ""
+		s.reportMu.Unlock()
+		if !more {
 			return
 		}
 	}
@@ -1479,17 +1721,18 @@ func computeUserHash(users []model.UserSpec) string {
 
 // sendDeviceBatch reports local device snapshot to panel via WS.
 func (s *Service) sendDeviceBatch() {
-	if s.wsClient == nil || !s.wsClient.IsConnected() {
+	if s.wsClient == nil || !s.wsClient.IsConnected() || s.tracker == nil || s.sink == nil {
 		return
 	}
 
-	devices := s.tracker.FlushAliveIPs()
-	// FlushAliveIPs returns nil if no changes since last flush
+	sample := s.tracker.FlushConnectionSnapshot()
+	devices := sample.Alive
+	// A nil snapshot means no IP/count change since the last flush
 	if devices == nil {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return
 	}
-	if !s.sink.ReportDevices(s.wsClient, devices) {
+	if !s.sink.ReportDevices(s.wsClient, devices, sample.UserConns, sample.Version) {
 		s.tracker.MarkAliveDirty()
 		return
 	}

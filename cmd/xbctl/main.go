@@ -19,6 +19,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/buildinfo"
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/selfupdate"
 	"github.com/cedar2025/xboard-node/internal/systune"
 	"gopkg.in/yaml.v3"
 )
@@ -51,7 +52,7 @@ type fileRootConfig struct {
 	WS        *config.WSConfig   `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
 	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance      `yaml:"instances,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -415,6 +416,13 @@ func runUpgrade(args []string) error {
 	if err := downloadFile(cliURL, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download xbctl: %w", err)
+	}
+
+	if err := selfupdate.VerifyRelease(resolveDownloadURL("SHA256SUMS", version), map[string]string{
+		"xboard-node-linux-" + arch: newBinary,
+		"xbctl-linux-" + arch:       newCLI,
+	}); err != nil {
+		return cleanupFiles(newBinary, newCLI, err)
 	}
 
 	if err := os.Chmod(newBinary, 0o755); err != nil {

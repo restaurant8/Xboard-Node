@@ -453,3 +453,99 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
 	}
 }
+
+func TestReportPreservesSnapshotVersionAndEmptyState(t *testing.T) {
+	var received map[string]interface{}
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	defer ts.Close()
+	const version = "7:1800000000000000001"
+	if err := client.Report("", nil, nil, map[int][]string{}, nil, map[int]int{}, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil, version); err != nil {
+		t.Fatal(err)
+	}
+	if received["snapshot_version"] != version {
+		t.Fatalf("version lost precision: %#v", received["snapshot_version"])
+	}
+	for _, key := range []string{"alive", "user_conns"} {
+		m, ok := received[key].(map[string]interface{})
+		if !ok || len(m) != 0 {
+			t.Fatalf("%s must be an empty object: %#v", key, received[key])
+		}
+	}
+}
+
+func TestHandshakeRegistersOneBootSessionAndPreservesEpoch(t *testing.T) {
+	var requests []map[string]interface{}
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		requests = append(requests, payload)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"snapshot_epoch":"7","settings":[],"websocket":{"enabled":false}}`))
+	})
+	defer ts.Close()
+	for i := 0; i < 2; i++ {
+		hs, err := client.Handshake()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hs.SnapshotEpoch != "7" {
+			t.Fatalf("lost epoch: %+v", hs)
+		}
+	}
+	if requests[0]["instance_id"] != client.InstanceID() || requests[0]["snapshot_session"] == "" {
+		t.Fatalf("missing boot identity: %#v", requests[0])
+	}
+	if _, ok := requests[1]["snapshot_session"]; ok {
+		t.Fatal("discovery must not allocate another boot epoch")
+	}
+	child := client.ForNode(9)
+	if child.snapshotSession == client.snapshotSession || child.snapshotSession == "" {
+		t.Fatal("a new node service requires a new boot session")
+	}
+}
+
+func TestDiscoverHandshakeDoesNotRegisterOrConsumeSnapshotSession(t *testing.T) {
+	var requests []map[string]interface{}
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		requests = append(requests, payload)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"snapshot_epoch":"9","settings":[],"websocket":{"enabled":true,"ws_url":"ws://127.0.0.1:8076"}}`))
+	})
+	defer ts.Close()
+
+	hs, err := client.DiscoverHandshake()
+	if err != nil {
+		t.Fatalf("DiscoverHandshake error: %v", err)
+	}
+	if !hs.WebSocket.Enabled || hs.WebSocket.WSURL != "ws://127.0.0.1:8076" {
+		t.Fatalf("unexpected discovery response: %+v", hs)
+	}
+	if _, hasSession := requests[0]["snapshot_session"]; hasSession {
+		t.Fatalf("DiscoverHandshake must not send snapshot_session: %#v", requests[0])
+	}
+	if client.snapshotEpochSet.Load() {
+		t.Fatal("DiscoverHandshake must not mark snapshotEpochSet")
+	}
+
+	// A real startup Handshake afterwards must still send snapshot_session.
+	if _, err := client.Handshake(); err != nil {
+		t.Fatalf("Handshake error: %v", err)
+	}
+	if requests[1]["snapshot_session"] == nil || requests[1]["snapshot_session"] == "" {
+		t.Fatalf("subsequent Handshake missing snapshot_session: %#v", requests[1])
+	}
+	if !client.snapshotEpochSet.Load() {
+		t.Fatal("expected Handshake to mark snapshotEpochSet")
+	}
+}

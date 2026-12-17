@@ -9,6 +9,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/cert"
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -627,5 +628,169 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 	}
 	if got := err.Error(); got != "reality tls requires tls_settings.server_name or tls_settings.dest" {
 		t.Fatalf("unexpected error: %v", got)
+	}
+}
+
+type fakePushClient struct {
+	connected bool
+}
+
+func (f *fakePushClient) Run(context.Context) {}
+func (f *fakePushClient) IsConnected() bool   { return f.connected }
+func (f *fakePushClient) SendDeviceReport(map[int][]string, map[int]int, string) bool {
+	return f.connected
+}
+
+type recordedDeviceReport struct {
+	devices   map[int][]string
+	userConns map[int]int
+	version   string
+}
+
+type fakeSink struct {
+	reportErr        error
+	reportDevicesOK  bool
+	reportCalls      int
+	deviceReports    []recordedDeviceReport
+}
+
+func (f *fakeSink) Report(controlplane.ReportPayload) error {
+	f.reportCalls++
+	return f.reportErr
+}
+func (f *fakeSink) ReportDevices(_ controlplane.PushClient, devices map[int][]string, userConns map[int]int, snapshotVersion string) bool {
+	if !f.reportDevicesOK {
+		return false
+	}
+	f.deviceReports = append(f.deviceReports, recordedDeviceReport{
+		devices:   devices,
+		userConns: userConns,
+		version:   snapshotVersion,
+	})
+	return true
+}
+func (f *fakeSink) SupportsReporting() bool     { return true }
+func (f *fakeSink) SupportsDeviceReports() bool { return true }
+
+func TestHandleWSStatusReconnectMarksAliveDirtyAndPushesSnapshot(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.tracker = tracker.New()
+	s.wsClient = &fakePushClient{connected: true}
+	sink := &fakeSink{reportDevicesOK: true}
+	s.sink = sink
+
+	// Populate tracker and flush once so the snapshot is clean (unchanged).
+	s.tracker.ProcessWithUserConns(
+		nil,
+		map[int]map[string]bool{1: {"198.51.100.1": true}},
+		map[int]int{1: 4},
+		4,
+	)
+	if initial := s.tracker.FlushConnectionSnapshot(); initial.Alive == nil {
+		t.Fatal("expected initial snapshot flush")
+	}
+	if unchanged := s.tracker.FlushConnectionSnapshot(); unchanged.Alive != nil {
+		t.Fatal("expected clean tracker before WS reconnect")
+	}
+
+	// Simulate WS reconnect: must mark snapshot dirty and push immediately.
+	s.handleWSStatus(context.Background(), controlplane.StatusChange{Connected: true})
+
+	if len(sink.deviceReports) != 1 {
+		t.Fatalf("deviceReports after reconnect = %d, want 1", len(sink.deviceReports))
+	}
+	got := sink.deviceReports[0]
+	if len(got.devices[1]) != 1 || got.devices[1][0] != "198.51.100.1" {
+		t.Fatalf("unexpected devices on reconnect: %#v", got.devices)
+	}
+	if got.userConns[1] != 4 {
+		t.Fatalf("userConns[1] = %d, want 4", got.userConns[1])
+	}
+	if got.version == "" {
+		t.Fatal("expected non-empty snapshot version on reconnect")
+	}
+
+	// If reconnect push fails (e.g. write queue full), tracker must stay dirty for retry.
+	sink.reportDevicesOK = false
+	s.handleWSStatus(context.Background(), controlplane.StatusChange{Connected: true})
+	sink.reportDevicesOK = true
+	s.sendDeviceBatch()
+	if len(sink.deviceReports) != 2 {
+		t.Fatalf("expected retry push after failed reconnect send, got %d reports", len(sink.deviceReports))
+	}
+}
+
+func TestStopKernelAndTrackAndEnforceClearTrackedConnections(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.tracker = tracker.New()
+
+	s.tracker.ProcessWithUserConns(
+		nil,
+		map[int]map[string]bool{9: {"203.0.113.9": true}},
+		map[int]int{9: 2},
+		2,
+	)
+	beforeStop := s.tracker.CurrentConnectionSnapshot()
+	if len(beforeStop.Alive) != 1 || beforeStop.UserConns[9] != 2 {
+		t.Fatalf("unexpected pre-stop snapshot: %+v", beforeStop)
+	}
+
+	// stopKernel stops the kernel and immediately publishes an empty drain snapshot.
+	s.stopKernel()
+	if k.IsRunning() {
+		t.Fatal("expected kernel to be stopped")
+	}
+	afterStop := s.tracker.CurrentConnectionSnapshot()
+	if len(afterStop.Alive) != 0 || afterStop.UserConns == nil || len(afterStop.UserConns) != 0 {
+		t.Fatalf("expected empty drain snapshot after stopKernel, got %+v", afterStop)
+	}
+	if afterStop.Version == beforeStop.Version {
+		t.Fatal("expected stopKernel drain to advance snapshot version")
+	}
+	if s.tracker.ActiveConnections() != 0 {
+		t.Fatalf("ActiveConnections = %d, want 0", s.tracker.ActiveConnections())
+	}
+
+	// Also verify trackAndEnforce clears ghost online devices if kernel stopped externally.
+	s.tracker.ProcessWithUserConns(
+		nil,
+		map[int]map[string]bool{10: {"203.0.113.10": true}},
+		map[int]int{10: 3},
+		3,
+	)
+	s.trackAndEnforce(context.Background())
+	cleared := s.tracker.CurrentConnectionSnapshot()
+	if len(cleared.Alive) != 0 || cleared.UserConns == nil || len(cleared.UserConns) != 0 {
+		t.Fatalf("expected trackAndEnforce to clear stopped kernel state, got %+v", cleared)
+	}
+
+	// Subsequent ticks while already empty must not emit redundant versions.
+	vCleared := cleared.Version
+	s.trackAndEnforce(context.Background())
+	if again := s.tracker.CurrentConnectionSnapshot(); again.Version != vCleared {
+		t.Fatalf("redundant empty sample published while kernel remained stopped: %s -> %s", vCleared, again.Version)
+	}
+}
+
+func TestPushReportSyncFailureDoesNotAccumulateAliveIPsBuf(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.cfg = &config.Config{Panel: config.PanelConfig{NodeID: 3}, Kernel: config.KernelConfig{Type: "xray"}}
+	s.tracker = tracker.New()
+	s.source = controlplane.NewLocalControlPlane(s.cfg)
+	s.sink = &fakeSink{reportErr: errors.New("panel down")}
+
+	s.tracker.ProcessWithUserConns(nil, map[int]map[string]bool{1: {"1.1.1.1": true}}, map[int]int{1: 1}, 1)
+	s.pushReportSync()
+
+	// Advance to empty state; failed HTTP report must not have restored old IPs into aliveIPsBuf.
+	s.tracker.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+	s.pushReportSync()
+
+	flushed := s.tracker.FlushAliveIPs()
+	if flushed != nil && len(flushed) != 0 {
+		t.Fatalf("failed HTTP reports leaked old alive IPs: %#v", flushed)
 	}
 }

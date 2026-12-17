@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -73,7 +74,9 @@ type userStats struct {
 func (u *userStats) addConn(sourceIP string) {
 	u.mu.Lock()
 	u.connCount++
-	u.ips[sourceIP]++
+	if sourceIP != "" {
+		u.ips[sourceIP]++
+	}
 	u.mu.Unlock()
 }
 
@@ -81,9 +84,11 @@ func (u *userStats) addConn(sourceIP string) {
 func (u *userStats) removeConn(sourceIP string) {
 	u.mu.Lock()
 	u.connCount--
-	u.ips[sourceIP]--
-	if u.ips[sourceIP] <= 0 {
-		delete(u.ips, sourceIP)
+	if sourceIP != "" {
+		u.ips[sourceIP]--
+		if u.ips[sourceIP] <= 0 {
+			delete(u.ips, sourceIP)
+		}
 	}
 	u.mu.Unlock()
 }
@@ -244,6 +249,9 @@ func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
 	for uid, ips := range users {
 		m := make(map[string]bool, len(ips))
 		for _, ip := range ips {
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				ip = addr.Unmap().String()
+			}
 			m[ip] = true
 		}
 		t.globalDevices[uid] = m
@@ -251,6 +259,13 @@ func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
 	t.globalLastUpdate = time.Now()
 	t.globalMu.Unlock()
 	nlog.Core().Debug("global device state updated", "users", len(users))
+}
+
+func normalizeSourceIP(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	return addr.Unmap().String()
 }
 
 // ClearGlobalDevices resets global device state (on WS disconnect).
@@ -272,7 +287,7 @@ func (t *ConnTracker) RoutedConnection(
 	_ adapter.Rule, _ adapter.Outbound,
 ) net.Conn {
 	uuid := metadata.User
-	sourceIP := metadata.Source.Addr.String()
+	sourceIP := normalizeSourceIP(metadata.Source.Addr)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -284,7 +299,7 @@ func (t *ConnTracker) RoutedConnection(
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
+					"limit", limit)
 				conn.Close()
 				return conn
 			}
@@ -331,7 +346,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	_ adapter.Rule, _ adapter.Outbound,
 ) N.PacketConn {
 	uuid := metadata.User
-	sourceIP := metadata.Source.Addr.String()
+	sourceIP := normalizeSourceIP(metadata.Source.Addr)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -343,7 +358,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
+					"limit", limit)
 				conn.Close()
 				return conn
 			}
@@ -430,6 +445,10 @@ func (t *ConnTracker) addTrafficStat(key trafficStatKey, upload, download int64)
 
 	shard := &t.trafficStatShards[trafficStatShardIndex(key)]
 	shard.mu.Lock()
+	if !t.trafficStatsEnabled.Load() {
+		shard.mu.Unlock()
+		return
+	}
 	if _, exists := shard.items[key]; !exists && len(shard.items) >= maxTrafficStatEntriesPerShard {
 		// Shard is full: fold this new destination into a per-user "other"
 		// bucket so memory stays bounded. Keep the userID (>0 required for the
@@ -522,7 +541,7 @@ func hashString(hash uint32, value string) uint32 {
 // checkDeviceGate rejects connections exceeding device limit.
 // Strategy: merge local + global state when fresh; local-only when stale.
 func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
-	if us == nil || limit <= 0 {
+	if us == nil || limit <= 0 || sourceIP == "" {
 		return false
 	}
 
@@ -562,7 +581,7 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 			}
 		}
 		nlog.Core().Debug("device limit: local over limit, rejecting",
-			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
+			"localIPs", localCount, "limit", limit)
 		return true
 	}
 
@@ -598,7 +617,7 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 		}
 	}
 	nlog.Core().Debug("device limit: total over limit, rejecting",
-		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
+		"totalIPs", len(allIPs), "limit", limit)
 	return true
 }
 

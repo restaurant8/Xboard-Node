@@ -2,6 +2,8 @@ package panel
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,16 +35,20 @@ var (
 // When machineID > 0 the client uses machine-level authentication
 // (machine_id + token) instead of the legacy (token + node_type) scheme.
 type Client struct {
-	baseURL    string
-	token      string
-	nodeID     int
-	nodeType   string
-	machineID  int
-	instanceID string
-	httpClient *http.Client
+	baseURL          string
+	token            string
+	nodeID           int
+	nodeType         string
+	machineID        int
+	instanceID       string
+	snapshotSession  string
+	snapshotEpochSet atomic.Bool
+	httpClient       *http.Client
 
-	configETag string
-	userETag   string
+	etagMu                           sync.Mutex
+	configGeneration, userGeneration uint64
+	configETag                       string
+	userETag                         string
 
 	apiSuccess atomic.Uint64
 	apiFailure atomic.Uint64
@@ -68,6 +74,10 @@ func stableInstanceID(cfg config.PanelConfig) string {
 		}
 	}
 	if host == "" {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err == nil {
+			return "ephemeral-" + hex.EncodeToString(rnd[:])
+		}
 		return ""
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", host, cfg.NodeID, cfg.NodeType)))
@@ -77,12 +87,13 @@ func stableInstanceID(cfg config.PanelConfig) string {
 // NewClient creates a new panel API client.
 func NewClient(cfg config.PanelConfig) *Client {
 	return &Client{
-		baseURL:    strings.TrimRight(cfg.URL, "/"),
-		token:      cfg.Token,
-		nodeID:     cfg.NodeID,
-		nodeType:   cfg.NodeType,
-		machineID:  cfg.MachineID,
-		instanceID: stableInstanceID(cfg),
+		baseURL:         strings.TrimRight(cfg.URL, "/"),
+		token:           cfg.Token,
+		nodeID:          cfg.NodeID,
+		nodeType:        cfg.NodeType,
+		machineID:       cfg.MachineID,
+		instanceID:      stableInstanceID(cfg),
+		snapshotSession: rand.Text(),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -98,13 +109,14 @@ func NewClient(cfg config.PanelConfig) *Client {
 // same base URL, auth, instance identity and HTTP transport. ETags and metric counters start fresh.
 func (c *Client) ForNode(nodeID int) *Client {
 	return &Client{
-		baseURL:    c.baseURL,
-		token:      c.token,
-		nodeID:     nodeID,
-		nodeType:   c.nodeType,
-		machineID:  c.machineID,
-		instanceID: c.instanceID,
-		httpClient: c.httpClient,
+		baseURL:         c.baseURL,
+		token:           c.token,
+		nodeID:          nodeID,
+		nodeType:        c.nodeType,
+		machineID:       c.machineID,
+		instanceID:      c.instanceID,
+		snapshotSession: rand.Text(),
+		httpClient:      c.httpClient,
 	}
 }
 
@@ -118,25 +130,49 @@ func (c *Client) InstanceID() string {
 // returns a full response instead of 304. Used by machine mode after a
 // pre-fetch to probe the transport type.
 func (c *Client) ResetConfigETag() {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
+	c.configGeneration++
 	c.configETag = ""
 }
 
 // Handshake calls the new v2 API to get WS config + initial data in one shot.
 func (c *Client) Handshake() (*HandshakeResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/handshake", nil, "")
+	return c.HandshakeContext(context.Background(), true)
+}
+
+// DiscoverHandshake probes panel handshake metadata (such as WebSocket
+// availability) without registering or consuming a snapshot_session boot epoch.
+func (c *Client) DiscoverHandshake() (*HandshakeResponse, error) {
+	return c.HandshakeContext(context.Background(), false)
+}
+
+func (c *Client) HandshakeContext(ctx context.Context, registerSession bool) (*HandshakeResponse, error) {
+	payload := map[string]interface{}{"instance_id": c.instanceID}
+	if registerSession && !c.snapshotEpochSet.Load() {
+		payload["snapshot_session"] = c.snapshotSession
+	}
+	c.injectAuth(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode handshake: %w", err)
+	}
+	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/handshake", body, "")
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("handshake status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("handshake status %d", resp.StatusCode)
 	}
 
 	var hs HandshakeResponse
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
+	}
+	if registerSession && hs.SnapshotEpoch != "" {
+		c.snapshotEpochSet.Store(true)
 	}
 	return &hs, nil
 }
@@ -148,8 +184,21 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 func (c *Client) Report(reportID string, traffic map[int][2]int64, trafficStats []report.TrafficStat, alive map[int][]string, online map[int]int, userConns map[int]int,
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
+	snapshotVersion ...string,
+) error {
+	return c.ReportAt(context.Background(), 0, reportID, traffic, trafficStats, alive, online, userConns, cpu, mem, swap, disk, metrics, snapshotVersion...)
+}
+
+// ReportAt keeps the original billing time when retrying a report.
+func (c *Client) ReportAt(ctx context.Context, recordAt int64, reportID string, traffic map[int][2]int64, trafficStats []report.TrafficStat, alive map[int][]string, online map[int]int, userConns map[int]int,
+	cpu float64, mem, swap, disk [2]uint64,
+	metrics map[string]interface{},
+	snapshotVersion ...string,
 ) error {
 	payload := make(map[string]interface{})
+	if len(snapshotVersion) > 0 && snapshotVersion[0] != "" {
+		payload["snapshot_version"] = snapshotVersion[0]
+	}
 
 	if c.instanceID != "" {
 		payload["instance_id"] = c.instanceID
@@ -157,6 +206,9 @@ func (c *Client) Report(reportID string, traffic map[int][2]int64, trafficStats 
 
 	if reportID != "" && (len(traffic) > 0 || len(trafficStats) > 0) {
 		payload["report_id"] = reportID
+		if recordAt > 0 {
+			payload["record_at"] = recordAt
+		}
 	}
 
 	if len(traffic) > 0 {
@@ -230,7 +282,7 @@ func (c *Client) Report(reportID string, traffic map[int][2]int64, trafficStats 
 		payload["metrics"] = metrics
 	}
 
-	return c.postJSON("/api/v2/server/report", payload)
+	return c.postJSONContext(ctx, "/api/v2/server/report", payload)
 }
 
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
@@ -281,7 +333,15 @@ func (c *Client) userPath() string {
 
 // GetConfig fetches node configuration. Returns nil if not modified (304).
 func (c *Client) GetConfig() (*NodeConfig, error) {
-	resp, err := c.doRequest("GET", c.configPath(), nil, c.configETag)
+	return c.GetConfigContext(context.Background())
+}
+
+func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, error) {
+	c.etagMu.Lock()
+	c.configGeneration++
+	generation, tag := c.configGeneration, c.configETag
+	c.etagMu.Unlock()
+	resp, err := c.doRequestContext(ctx, "GET", c.configPath(), nil, tag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
@@ -291,8 +351,7 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 
 	var raw map[string]interface{}
@@ -303,7 +362,7 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 	var cfg NodeConfig
 	// Use mapstructure for weak type conversion (string -> int, bool -> string, etc.)
 	if err := decodeWeakRaw(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("weak decode config: %w", err)
+		return nil, fmt.Errorf("invalid panel config (%T)", err)
 	}
 
 	// Basic validation
@@ -311,15 +370,25 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 		return nil, fmt.Errorf("invalid config: missing protocol")
 	}
 
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.configETag = etag
+	c.etagMu.Lock()
+	if generation == c.configGeneration {
+		c.configETag = resp.Header.Get("ETag")
 	}
+	c.etagMu.Unlock()
 	return &cfg, nil
 }
 
 // GetUsers fetches available users. Returns nil if not modified (304).
 func (c *Client) GetUsers() ([]User, error) {
-	resp, err := c.doRequest("GET", c.userPath(), nil, c.userETag)
+	return c.GetUsersContext(context.Background())
+}
+
+func (c *Client) GetUsersContext(ctx context.Context) ([]User, error) {
+	c.etagMu.Lock()
+	c.userGeneration++
+	generation, tag := c.userGeneration, c.userETag
+	c.etagMu.Unlock()
+	resp, err := c.doRequestContext(ctx, "GET", c.userPath(), nil, tag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}
@@ -329,8 +398,7 @@ func (c *Client) GetUsers() ([]User, error) {
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 
 	var usersResp UsersResponse
@@ -338,9 +406,18 @@ func (c *Client) GetUsers() ([]User, error) {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
 
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.userETag = etag
+	if usersResp.Users == nil {
+		return nil, fmt.Errorf("invalid response: missing users collection")
 	}
+	// Empty snapshots require repeated positive confirmation from the panel.
+	c.etagMu.Lock()
+	if generation == c.userGeneration {
+		c.userETag = ""
+		if len(usersResp.Users) > 0 {
+			c.userETag = resp.Header.Get("ETag")
+		}
+	}
+	c.etagMu.Unlock()
 	return usersResp.Users, nil
 }
 
@@ -381,21 +458,28 @@ func (c *Client) PushStatus(cpu float64, mem, swap, disk [2]uint64) error {
 
 // ResetETags clears cached ETags, forcing full responses
 func (c *Client) ResetETags() {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
+	c.configGeneration++
+	c.userGeneration++
 	c.configETag = ""
 	c.userETag = ""
 }
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.
 func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes", nil, "")
+	return c.GetMachineNodesContext(context.Background())
+}
+
+func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesResponse, error) {
+	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/machine/nodes", nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("get machine nodes: %w", err)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("machine nodes status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("machine nodes status %d", resp.StatusCode)
 	}
 
 	var out MachineNodesResponse
@@ -407,7 +491,7 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 
 // ReportMachineStatus sends machine-level load metrics to the panel.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64, meta map[string]interface{}) error {
+func (c *Client) ReportMachineStatus(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64, meta map[string]interface{}) error {
 	payload := map[string]interface{}{
 		"cpu":  cpu,
 		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
@@ -422,7 +506,7 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 	if len(meta) > 0 {
 		payload["meta"] = meta
 	}
-	return c.postJSON("/api/v2/server/machine/status", payload)
+	return c.postJSONContext(ctx, "/api/v2/server/machine/status", payload)
 }
 
 // injectAuth writes authentication fields into a payload map.
@@ -461,6 +545,9 @@ func (c *Client) authQuery() url.Values {
 
 // postJSON marshals a map payload (with auth fields injected) and POSTs it.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
+	return c.postJSONContext(context.Background(), path, payload)
+}
+func (c *Client) postJSONContext(ctx context.Context, path string, payload map[string]interface{}) error {
 	c.injectAuth(payload)
 
 	body, err := json.Marshal(payload)
@@ -468,22 +555,21 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	resp, err := c.doRequest("POST", path, body, "")
+	resp, err := c.doRequestContext(ctx, "POST", path, body, "")
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
+		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 	// Note: success/failure is already counted in doRequest based on the HTTP
 	// status, so we must not increment apiSuccess again here (would double-count).
 	return nil
 }
 
-func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+func (c *Client) doRequestContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -498,9 +584,9 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 		bodyReader = bytes.NewReader(merged)
 	}
 
-	req, err := http.NewRequest(method, fullURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid panel request (%T)", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -514,7 +600,10 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.apiFailure.Add(1)
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("panel transport failure (%T)", err)
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {

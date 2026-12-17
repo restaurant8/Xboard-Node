@@ -1,6 +1,9 @@
 package tracker
 
 import (
+	"math"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -272,5 +275,181 @@ func TestTrafficAccumulation(t *testing.T) {
 	// Total: 100+200+50 = 350 upload, 200+300+100 = 600 download
 	if flushed[1] != [2]int64{350, 600} {
 		t.Errorf("accumulated: got %v, want [350,600]", flushed[1])
+	}
+}
+
+func parseVersionNum(t *testing.T, v string) int64 {
+	t.Helper()
+	if idx := strings.LastIndex(v, ":"); idx >= 0 {
+		v = v[idx+1:]
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		t.Fatalf("parse version %q: %v", v, err)
+	}
+	return n
+}
+
+func TestConnectionSnapshotSharesSampleAndVersionsClockRollback(t *testing.T) {
+	tr := New()
+	clock := time.Now().Add(time.Hour)
+	tr.nowFunc = func() time.Time { return clock }
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{1: {"198.51.100.1": true}}, map[int]int{1: 300}, 300)
+	old := tr.CurrentConnectionSnapshot()
+	clock = clock.Add(-time.Hour)
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+	drained := tr.CurrentConnectionSnapshot()
+	if parseVersionNum(t, old.Version) >= parseVersionNum(t, drained.Version) {
+		t.Fatalf("sample versions not numerically monotonic: %s >= %s", old.Version, drained.Version)
+	}
+	if len(old.Alive[1]) != 1 || old.UserConns[1] != 300 || old.Online[1] != 1 {
+		t.Fatalf("old sample was mutated: %+v", old)
+	}
+	if drained.Alive == nil || drained.UserConns == nil || len(drained.Alive) != 0 || len(drained.UserConns) != 0 {
+		t.Fatalf("drain must retain explicit empty maps: %+v", drained)
+	}
+	old.Alive[1][0] = "mutated"
+	old.UserConns[1] = 5
+	if got := tr.CurrentConnectionSnapshot(); got.Version != drained.Version || len(got.Alive) != 0 {
+		t.Fatalf("snapshot isolation failed: %+v", got)
+	}
+}
+
+func TestFlushConnectionSnapshotSendsCountChangesWithoutIPChanges(t *testing.T) {
+	tr := New()
+	ips := map[int]map[string]bool{1: {"198.51.100.1": true}}
+	tr.ProcessWithUserConns(nil, ips, map[int]int{1: 1}, 1)
+	first := tr.FlushConnectionSnapshot()
+	if first.Alive == nil || first.UserConns[1] != 1 {
+		t.Fatalf("missing initial sample: %+v", first)
+	}
+	if got := tr.FlushConnectionSnapshot(); got.Alive != nil {
+		t.Fatal("unchanged state should not be re-emitted")
+	}
+	tr.ProcessWithUserConns(nil, ips, map[int]int{1: 300}, 300)
+	got := tr.FlushConnectionSnapshot()
+	if got.Alive == nil || got.UserConns[1] != 300 || got.Version == first.Version {
+		t.Fatalf("missed concurrency-only change: %+v", got)
+	}
+	tr.MarkAliveDirty()
+	if retry := tr.FlushConnectionSnapshot(); retry.Version != got.Version || retry.UserConns[1] != 300 {
+		t.Fatalf("retry must use same immutable sample: %+v", retry)
+	}
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+	if empty := tr.FlushConnectionSnapshot(); empty.Alive == nil || empty.UserConns == nil || len(empty.UserConns) != 0 {
+		t.Fatalf("lost explicit drain: %+v", empty)
+	}
+}
+
+func TestSnapshotEpochSeedsInitialAndSubsequentSamples(t *testing.T) {
+	tr := New()
+	if err := tr.SetSnapshotEpoch("7"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.CurrentConnectionSnapshot(); !strings.HasPrefix(got.Version, "7:") {
+		t.Fatalf("initial sample lacks boot epoch: %+v", got)
+	}
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+	if got := tr.CurrentConnectionSnapshot(); !strings.HasPrefix(got.Version, "7:") {
+		t.Fatalf("processed sample lacks boot epoch: %+v", got)
+	}
+	for _, invalid := range []string{"0", "01", "bad", "1:2"} {
+		if err := tr.SetSnapshotEpoch(invalid); err == nil {
+			t.Fatalf("accepted invalid epoch %q", invalid)
+		}
+	}
+}
+
+func TestSnapshotVersionPositiveOnZeroNegativeAndMaxClock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clock time.Time
+	}{
+		{name: "zero_unix", clock: time.Unix(0, 0)},
+		{name: "negative_unix", clock: time.Unix(-3600, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newWithNow(func() time.Time { return tc.clock })
+			initSnap := tr.CurrentConnectionSnapshot()
+			v0 := parseVersionNum(t, initSnap.Version)
+			if v0 != 1 {
+				t.Fatalf("initial version = %d, want 1", v0)
+			}
+			tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+			v1 := parseVersionNum(t, tr.CurrentConnectionSnapshot().Version)
+			if v1 != 2 {
+				t.Fatalf("first process version = %d, want 2", v1)
+			}
+			tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+			v2 := parseVersionNum(t, tr.CurrentConnectionSnapshot().Version)
+			if v2 != 3 {
+				t.Fatalf("second process version = %d, want 3", v2)
+			}
+		})
+	}
+
+	// Guard against int64 overflow at math.MaxInt64.
+	tr := New()
+	tr.lastSnapshotVersion = math.MaxInt64
+	tr.nowFunc = func() time.Time { return time.Unix(0, 0) }
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+	vMax := parseVersionNum(t, tr.CurrentConnectionSnapshot().Version)
+	if vMax != math.MaxInt64 {
+		t.Fatalf("version at MaxInt64 overflowed to %d, want %d", vMax, int64(math.MaxInt64))
+	}
+}
+
+func TestInitialEmptySnapshotAlignedWithUserConnsHash(t *testing.T) {
+	tr := New()
+	cur := tr.CurrentConnectionSnapshot()
+	if cur.Alive == nil || cur.UserConns == nil || len(cur.Alive) != 0 || len(cur.UserConns) != 0 {
+		t.Fatalf("initial snapshot should have explicit empty maps: %+v", cur)
+	}
+	// Without any changes or MarkAliveDirty, FlushConnectionSnapshot must not emit
+	// a spurious partial snapshot before the first sample.
+	if got := tr.FlushConnectionSnapshot(); got.Alive != nil {
+		t.Fatalf("expected nil flush on untouched initial tracker, got %+v", got)
+	}
+	// When marked dirty (e.g. WS reconnect), it must emit a complete empty snapshot
+	// including non-nil userConns.
+	tr.MarkAliveDirty()
+	dirty := tr.FlushConnectionSnapshot()
+	if dirty.Alive == nil || dirty.UserConns == nil || len(dirty.Alive) != 0 || len(dirty.UserConns) != 0 {
+		t.Fatalf("dirty initial flush must include complete empty maps: %+v", dirty)
+	}
+}
+
+func TestFlushConnectionSnapshotRefreshesWhenOnlyUserConnsNonEmpty(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	tr := newWithNow(func() time.Time { return now })
+	tr.aliveRefreshInterval = 120 * time.Second
+
+	// User has active connections but no IP (e.g. non-IP source).
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{7: 3}, 3)
+	first := tr.FlushConnectionSnapshot()
+	if first.Alive == nil || first.UserConns[7] != 3 {
+		t.Fatalf("first flush = %+v, want userConns[7]=3", first)
+	}
+
+	now = now.Add(60 * time.Second)
+	if mid := tr.FlushConnectionSnapshot(); mid.Alive != nil {
+		t.Fatalf("flush at +60s = %+v, want unchanged nil", mid)
+	}
+
+	now = now.Add(60 * time.Second)
+	refreshed := tr.FlushConnectionSnapshot()
+	if refreshed.Alive == nil || refreshed.UserConns[7] != 3 {
+		t.Fatalf("refresh at +120s must re-emit non-empty userConns, got %+v", refreshed)
+	}
+
+	// Once both aliveIPs and userConns drain, stop periodic refresh.
+	tr.ProcessWithUserConns(nil, map[int]map[string]bool{}, map[int]int{}, 0)
+	drained := tr.FlushConnectionSnapshot()
+	if drained.Alive == nil || len(drained.UserConns) != 0 {
+		t.Fatalf("drain flush = %+v, want explicit empty", drained)
+	}
+	now = now.Add(300 * time.Second)
+	if idle := tr.FlushConnectionSnapshot(); idle.Alive != nil {
+		t.Fatalf("idle after drain should not periodically refresh, got %+v", idle)
 	}
 }

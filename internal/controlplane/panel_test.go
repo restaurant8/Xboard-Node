@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -150,5 +151,72 @@ func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `translate node config: validate custom outbounds: custom_outbounds[0].protocol "hysteria2" is not supported by kernel "xray"`) {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestMachineInitialDoesNotStartWithoutSuccessfulHandshake(t *testing.T) {
+	var configCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/server/handshake" {
+			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+			return
+		}
+		configCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client := panelapi.NewClient(config.PanelConfig{URL: server.URL, Token: "token", MachineID: 7}).ForNode(1)
+	cp := NewMachinePanelControlPlane(client, config.KernelConfig{Type: "singbox"}, nil, nil)
+	if _, err := cp.Initial(context.Background(), nil, nil, nil); err == nil {
+		t.Fatal("must retry startup instead of emitting unversioned samples after handshake failure")
+	}
+	if configCalls.Load() != 0 {
+		t.Fatal("failed handshake must stop initialization")
+	}
+}
+
+func TestPanelControlPlaneDiscoverDoesNotConsumeSnapshotSession(t *testing.T) {
+	var handshakePayloads []map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/server/handshake":
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			handshakePayloads = append(handshakePayloads, body)
+			if len(handshakePayloads) == 1 {
+				// Simulate an older panel without snapshot_epoch during Initial().
+				_, _ = w.Write([]byte(`{"websocket":{"enabled":false},"settings":{"push_interval":60,"pull_interval":60}}`))
+				return
+			}
+			// Later panel upgrade enables WS and supports snapshot_epoch.
+			_, _ = w.Write([]byte(`{"snapshot_epoch":"4","websocket":{"enabled":true,"ws_url":"ws://127.0.0.1:8076"},"settings":{"push_interval":60,"pull_interval":60}}`))
+		case "/api/v1/server/UniProxy/config":
+			_, _ = w.Write([]byte(`{"protocol":"vmess","server_port":443}`))
+		case "/api/v1/server/UniProxy/user":
+			_, _ = w.Write([]byte(`{"users":[{"id":1,"uuid":"11111111-1111-1111-1111-111111111111"}]}`))
+		}
+	}))
+	defer server.Close()
+
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "singbox"})
+	if _, err := cp.Initial(context.Background(), nil, nil, nil); err != nil {
+		t.Fatalf("Initial error: %v", err)
+	}
+	push, err := cp.Discover(context.Background(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Discover error: %v", err)
+	}
+	if push == nil {
+		t.Fatal("expected Discover to return PushClient when WS is enabled")
+	}
+	if len(handshakePayloads) != 2 {
+		t.Fatalf("expected 2 handshakes, got %d", len(handshakePayloads))
+	}
+	if _, hasSession := handshakePayloads[0]["snapshot_session"]; !hasSession {
+		t.Fatalf("Initial handshake should carry snapshot_session: %#v", handshakePayloads[0])
+	}
+	if _, hasSession := handshakePayloads[1]["snapshot_session"]; hasSession {
+		t.Fatalf("Discover handshake must not send snapshot_session: %#v", handshakePayloads[1])
 	}
 }

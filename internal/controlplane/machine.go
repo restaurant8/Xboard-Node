@@ -6,7 +6,6 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
 )
 
@@ -54,27 +53,28 @@ func (p *MachinePanelControlPlane) Initial(
 	// In machine mode the orchestrator handles the shared WS handshake, but each
 	// node service still needs one initial REST snapshot so newly discovered nodes
 	// can start immediately instead of waiting for a subsequent WS full-sync.
-	hs, err := p.client.Handshake()
+	hs, err := p.client.HandshakeContext(ctx, true)
 	if err != nil {
-		nlog.Core().Debug("machine node handshake skipped, using REST", "error", err)
+		return Bootstrap{}, fmt.Errorf("machine node handshake: %w", err)
 	}
 
 	bootstrap := Bootstrap{}
 	if hs != nil {
+		bootstrap.SnapshotEpoch = hs.SnapshotEpoch
 		bootstrap.PushInterval = hs.Settings.PushInterval
 		bootstrap.PullInterval = hs.Settings.PullInterval
 		bootstrap.TrafficStatsMode = hs.Settings.TrafficStatsMode
 		bootstrap.TrafficStatsInterval = hs.Settings.TrafficStatsInterval
 	}
 
-	configSnapshot, err := p.client.GetConfig()
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
 	}
-	users, err := p.client.GetUsers()
+	users, err := p.client.GetUsersContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
@@ -83,7 +83,7 @@ func (p *MachinePanelControlPlane) Initial(
 		return Bootstrap{}, fmt.Errorf("machine initial config normalize: %w", err)
 	}
 	bootstrap.Users = model.UserSpecsFromPanel(users)
-	if bootstrap.TrafficStatsMode == "" {
+	if configSnapshot.BaseConfig.TrafficStatsMode != "" {
 		bootstrap.TrafficStatsMode = configSnapshot.BaseConfig.TrafficStatsMode
 		bootstrap.TrafficStatsInterval = configSnapshot.BaseConfig.TrafficStatsInterval
 	}
@@ -101,12 +101,19 @@ func (p *MachinePanelControlPlane) Initial(
 	return bootstrap, nil
 }
 
-func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	configSnapshot, err := p.client.GetConfig()
+func (p *MachinePanelControlPlane) ResetETags() { p.client.ResetETags() }
+
+func (p *MachinePanelControlPlane) Poll(ctx context.Context) (result Snapshot, err error) {
+	defer func() {
+		if err != nil {
+			p.ResetETags()
+		}
+	}()
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll config: %w", err)
 	}
-	users, err := p.client.GetUsers()
+	users, err := p.client.GetUsersContext(ctx)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
 	}
@@ -141,18 +148,22 @@ func (p *MachinePanelControlPlane) Discover(
 }
 
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
-	return p.client.Report(
+	ctx := payload.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.client.ReportAt(ctx, payload.RecordAt,
 		payload.ReportID, payload.Traffic, payload.TrafficStats, payload.Alive, payload.Online, payload.UserConns,
 		payload.CPU, payload.Mem, payload.Swap, payload.Disk,
-		payload.Metrics,
+		payload.Metrics, payload.SnapshotVersion,
 	)
 }
 
-func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) bool {
+func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string, userConns map[int]int, snapshotVersion string) bool {
 	if push == nil {
 		return false
 	}
-	return push.SendDeviceReport(devices)
+	return push.SendDeviceReport(devices, userConns, snapshotVersion)
 }
 
 func (p *MachinePanelControlPlane) Metrics() APIMetrics {

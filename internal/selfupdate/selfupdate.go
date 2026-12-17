@@ -3,7 +3,7 @@
 // WebSocket.
 //
 // Mechanics: download the release artifacts for the host architecture, verify
-// them (SHA256SUMS when available, plus a `-v` smoke test), atomically swap the
+// them (mandatory SHA256SUMS and a signature when pinned, plus a `-v` smoke test), atomically swap the
 // binaries, then trigger a graceful shutdown. The systemd unit ships with
 // Restart=always/RestartSec=5, so the service is relaunched from the freshly
 // swapped binary. We deliberately do NOT call `systemctl restart` from inside
@@ -16,7 +16,6 @@
 package selfupdate
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -231,17 +230,10 @@ func run(cmd Command) (string, error) {
 		return "", fmt.Errorf("download xbctl: %w", err)
 	}
 
-	// Verify checksums when the release publishes a SHA256SUMS manifest. Older
-	// releases without it fall back to the `-v` smoke test below.
-	if sums, ok := fetchChecksums(downloadURL(base, version, "SHA256SUMS")); ok {
-		if err := verifyChecksum(newBinary, binaryArtifact, sums); err != nil {
-			return "", cleanup(newBinary, newCLI, err)
-		}
-		if err := verifyChecksum(newCLI, cliArtifact, sums); err != nil {
-			return "", cleanup(newBinary, newCLI, err)
-		}
-	} else {
-		nlog.Core().Warn("SHA256SUMS unavailable for release, skipping checksum verification", "version", version)
+	if err := VerifyRelease(downloadURL(base, version, "SHA256SUMS"), map[string]string{
+		binaryArtifact: newBinary, cliArtifact: newCLI,
+	}); err != nil {
+		return "", cleanup(newBinary, newCLI, err)
 	}
 
 	if err := os.Chmod(newBinary, 0o755); err != nil {
@@ -479,31 +471,6 @@ func (p *progressReader) logComplete() {
 	nlog.Core().Info("self-upgrade download complete",
 		"artifact", p.label, "bytes", p.read,
 		"elapsed", time.Since(p.start).Round(time.Millisecond).String())
-}
-
-// fetchChecksums downloads and parses a SHA256SUMS manifest (lines of
-// "<hex>  <filename>"). Returns ok=false when the manifest is unavailable.
-func fetchChecksums(url string) (map[string]string, bool) {
-	resp, err := httpClient.Get(url)
-	if err != nil {
-		return nil, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, false
-	}
-	sums := make(map[string]string)
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 2 {
-			sums[filepath.Base(fields[len(fields)-1])] = strings.ToLower(fields[0])
-		}
-	}
-	if len(sums) == 0 {
-		return nil, false
-	}
-	return sums, true
 }
 
 func verifyChecksum(path, artifact string, sums map[string]string) error {

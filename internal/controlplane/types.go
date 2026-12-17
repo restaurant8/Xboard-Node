@@ -10,6 +10,7 @@ import (
 type EventType string
 
 const (
+	EventPullUsers     EventType = "sync.users.pull"
 	EventSyncConfig    EventType = "sync.config"
 	EventSyncUsers     EventType = "sync.users"
 	EventSyncUserDelta EventType = "sync.user.delta"
@@ -38,6 +39,7 @@ type APIMetrics struct {
 }
 
 type Bootstrap struct {
+	SnapshotEpoch        string
 	PushInterval         int
 	PullInterval         int
 	TrafficStatsMode     string
@@ -56,23 +58,26 @@ type Snapshot struct {
 }
 
 type ReportPayload struct {
-	ReportID     string
-	Traffic      map[int][2]int64
-	TrafficStats []report.TrafficStat
-	Alive        map[int][]string
-	Online       map[int]int
-	UserConns    map[int]int
-	CPU          float64
-	Mem          [2]uint64
-	Swap         [2]uint64
-	Disk         [2]uint64
-	Metrics      map[string]interface{}
+	Context         context.Context
+	RecordAt        int64
+	ReportID        string
+	SnapshotVersion string
+	Traffic         map[int][2]int64
+	TrafficStats    []report.TrafficStat
+	Alive           map[int][]string
+	Online          map[int]int
+	UserConns       map[int]int
+	CPU             float64
+	Mem             [2]uint64
+	Swap            [2]uint64
+	Disk            [2]uint64
+	Metrics         map[string]interface{}
 }
 
 type PushClient interface {
 	Run(ctx context.Context)
 	IsConnected() bool
-	SendDeviceReport(devices map[int][]string) bool
+	SendDeviceReport(devices map[int][]string, userConns map[int]int, snapshotVersion string) bool
 }
 
 type Source interface {
@@ -86,7 +91,7 @@ type Source interface {
 
 type Sink interface {
 	Report(payload ReportPayload) error
-	ReportDevices(push PushClient, devices map[int][]string) bool
+	ReportDevices(push PushClient, devices map[int][]string, userConns map[int]int, snapshotVersion string) bool
 	SupportsReporting() bool
 	SupportsDeviceReports() bool
 }

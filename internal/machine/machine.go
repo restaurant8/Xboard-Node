@@ -4,7 +4,6 @@ package machine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"runtime"
 	"sync"
@@ -22,6 +21,7 @@ import (
 
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
+	service *service.Service
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
@@ -36,8 +36,9 @@ type Orchestrator struct {
 	cfg    *config.Config
 	client *panel.Client // machine-level client (no node_id)
 
-	mu    sync.Mutex
-	nodes map[int]*nodeHandle // node_id → handle
+	mu       sync.Mutex
+	expected map[int]struct{}
+	nodes    map[int]*nodeHandle // node_id → handle
 
 	// Per-node mailbox keyed by node_id. Shared WS events are aggregated here
 	// and each node service drains the latest state when ready.
@@ -73,14 +74,40 @@ func New(cfg *config.Config) *Orchestrator {
 	}
 }
 
+func (o *Orchestrator) expect(nodes []panel.MachineNode) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.expected = make(map[int]struct{}, len(nodes))
+	for _, n := range nodes {
+		o.expected[n.ID] = struct{}{}
+	}
+}
+
+// Ready stays false when a child failed and awaits the next discovery.
+func (o *Orchestrator) Ready() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.expected == nil {
+		return false
+	}
+	for id := range o.expected {
+		h := o.nodes[id]
+		if h == nil || h.service == nil || !h.service.Ready() {
+			return false
+		}
+	}
+	return true
+}
+
 // Run is the main loop. It blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
 	o.runCtx = ctx
-	nodesResp, err := o.client.GetMachineNodes()
+	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
 		return fmt.Errorf("initial node discovery: %w", err)
 	}
 
+	o.expect(nodesResp.Nodes)
 	o.applyIntervals(nodesResp.BaseConfig)
 	nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
 		o.cfg.Machine.MachineID, len(nodesResp.Nodes)))
@@ -118,6 +145,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	o.mu.Lock()
+	if ctx.Err() != nil {
+		o.mu.Unlock()
+		return
+	}
 	if _, exists := o.nodes[mn.ID]; exists {
 		o.mu.Unlock()
 		return
@@ -126,7 +157,8 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	o.nodes[mn.ID] = &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	h := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	o.nodes[mn.ID] = h
 	o.mu.Unlock()
 
 	o.eventsMu.Lock()
@@ -140,7 +172,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// Pre-fetch node config to detect transport-based kernel requirements.
 	// If the transport (e.g. xhttp) is incompatible with the configured kernel
 	// (e.g. singbox), auto-switch to the required kernel for this node.
-	if cfgSnapshot, err := perNodeClient.GetConfig(); err == nil && cfgSnapshot != nil {
+	if cfgSnapshot, err := perNodeClient.GetConfigContext(nodeCtx); err == nil && cfgSnapshot != nil {
 		if resolved := model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type); resolved != nodeCfg.Kernel.Type {
 			nlog.Core().Info(fmt.Sprintf("machine: auto-switching kernel for node %d (%s→%s, transport=%s)",
 				mn.ID, nodeCfg.Kernel.Type, resolved, cfgSnapshot.Network))
@@ -168,14 +200,25 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, registerFn)
 	svc := service.NewWithControlPlane(nodeCfg, cp)
+	o.mu.Lock()
+	h.service = svc
+	o.mu.Unlock()
 
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
 		mn.ID, mn.Type, mn.Name))
 
 	go func() {
 		defer close(done)
-		defer o.unregisterNode(mn.ID)
-		if err := svc.Run(nodeCtx); err != nil {
+		defer cancel()
+		defer func() {
+			o.mu.Lock()
+			if o.nodes[mn.ID] == h {
+				delete(o.nodes, mn.ID)
+			}
+			o.mu.Unlock()
+		}()
+		defer o.unregisterNode(mn.ID, mb)
+		if err := svc.Run(nodeCtx); err != nil && nodeCtx.Err() == nil {
 			nlog.Core().Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
 		}
@@ -225,12 +268,13 @@ func (o *Orchestrator) stopAll() {
 // ─── Node discovery ──────────────────────────────────────────────────────
 
 func (o *Orchestrator) rediscover(ctx context.Context) {
-	nodesResp, err := o.client.GetMachineNodes()
+	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
 		return
 	}
 
+	o.expect(nodesResp.Nodes)
 	wanted := make(map[int]panel.MachineNode, len(nodesResp.Nodes))
 	for _, n := range nodesResp.Nodes {
 		wanted[n.ID] = n
@@ -265,7 +309,7 @@ func (o *Orchestrator) reportMachineStatus() {
 		"kernel":     o.cfg.Kernel.Type,
 		"arch":       runtime.GOARCH,
 	}
-	if err := o.client.ReportMachineStatus(
+	if err := o.client.ReportMachineStatus(o.runCtx,
 		s.CPU,
 		[2]uint64{s.MemTotal, s.MemUsed},
 		[2]uint64{s.SwapTotal, s.SwapUsed},
@@ -280,7 +324,7 @@ func (o *Orchestrator) reportMachineStatus() {
 // ─── WS mux ─────────────────────────────────────────────────────────────
 
 func (o *Orchestrator) tryStartWS(ctx context.Context) {
-	hs, err := o.client.Handshake()
+	hs, err := o.client.HandshakeContext(ctx, false)
 	if err != nil {
 		nlog.Core().Warn("machine ws handshake failed, REST only", "error", err)
 		return
@@ -296,6 +340,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		BackoffInitial:   time.Duration(o.cfg.WS.BackoffInitial) * time.Second,
 		BackoffMax:       time.Duration(o.cfg.WS.BackoffMax) * time.Second,
 		MachineID:        o.cfg.Machine.MachineID,
+		InstanceID:       o.client.InstanceID(),
 	}
 
 	o.ws = panel.NewWSClient(
@@ -367,10 +412,12 @@ func (o *Orchestrator) registerNode(nodeID int, st chan<- controlplane.StatusCha
 	o.eventsMu.Unlock()
 }
 
-func (o *Orchestrator) unregisterNode(nodeID int) {
+func (o *Orchestrator) unregisterNode(nodeID int, mb *controlplane.NodeMailbox) {
 	o.eventsMu.Lock()
-	delete(o.mailboxes, nodeID)
-	delete(o.statuses, nodeID)
+	if existing, ok := o.mailboxes[nodeID]; !ok || existing == mb {
+		delete(o.mailboxes, nodeID)
+		delete(o.statuses, nodeID)
+	}
 	o.eventsMu.Unlock()
 }
 
@@ -405,22 +452,9 @@ func (p *machineNodePush) IsConnected() bool {
 	return p.ws != nil && p.ws.IsConnected()
 }
 
-func (p *machineNodePush) SendDeviceReport(devices map[int][]string) bool {
+func (p *machineNodePush) SendDeviceReport(devices map[int][]string, userConns map[int]int, snapshotVersion string) bool {
 	if p.ws == nil {
 		return false
 	}
-	payload := map[string]interface{}{
-		"node_id": p.nodeID,
-	}
-	// Flatten into the standard format with node_id wrapper.
-	strDevices := make(map[string][]string, len(devices))
-	for uid, ips := range devices {
-		strDevices[fmt.Sprintf("%d", uid)] = ips
-	}
-	payload["devices"] = strDevices
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return false
-	}
-	return p.ws.TrySendRaw(panel.WSEventReportDevices, data)
+	return p.ws.SendDeviceReportForNode(p.nodeID, devices, userConns, snapshotVersion)
 }

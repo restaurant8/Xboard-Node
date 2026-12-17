@@ -1,18 +1,27 @@
 package xray
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	stdnet "net"
 	"sync"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 )
 
 func newTestDispatcher() *LimitDispatcher {
 	return &LimitDispatcher{
-		limitedIPs: make(map[string]map[string]int),
+		activeIPs: make(map[string]map[string]int),
+		userConns: make(map[string]int),
 	}
 }
 
@@ -46,22 +55,22 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	email1 := userEmail(1)
 
 	// First IP should be allowed
-	if ld.checkDeviceLimit(email1, "1.1.1.1", true) {
+	if ld.checkDeviceLimit(email1, "1.1.1.1") {
 		t.Error("first IP should be allowed")
 	}
 
 	// Second IP should be allowed (limit=2)
-	if ld.checkDeviceLimit(email1, "2.2.2.2", true) {
+	if ld.checkDeviceLimit(email1, "2.2.2.2") {
 		t.Error("second IP should be allowed")
 	}
 
 	// Third unique IP should be rejected
-	if !ld.checkDeviceLimit(email1, "3.3.3.3", true) {
+	if !ld.checkDeviceLimit(email1, "3.3.3.3") {
 		t.Error("third IP should be rejected (limit=2)")
 	}
 
 	// Same IP as first should be allowed (already connected)
-	if ld.checkDeviceLimit(email1, "1.1.1.1", true) {
+	if ld.checkDeviceLimit(email1, "1.1.1.1") {
 		t.Error("same IP should always be allowed")
 	}
 
@@ -69,7 +78,7 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	email2 := userEmail(2)
 	for i := 0; i < 10; i++ {
 		ip := "10.0.0." + string(rune('0'+i))
-		if ld.checkDeviceLimit(email2, ip, true) {
+		if ld.checkDeviceLimit(email2, ip) {
 			t.Errorf("user with no device limit should always be allowed (ip=%s)", ip)
 		}
 	}
@@ -83,11 +92,11 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits, nil)
 
 	// Add 2 IPs
-	ld.checkDeviceLimit(email, "1.1.1.1", true)
-	ld.checkDeviceLimit(email, "2.2.2.2", true)
+	ld.checkDeviceLimit(email, "1.1.1.1")
+	ld.checkDeviceLimit(email, "2.2.2.2")
 
 	// Third should be rejected
-	if !ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if !ld.checkDeviceLimit(email, "3.3.3.3") {
 		t.Error("third IP should be rejected")
 	}
 
@@ -95,7 +104,7 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 	ld.delConn(email, "1.1.1.1")
 
 	// Now third IP should be allowed
-	if ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if ld.checkDeviceLimit(email, "3.3.3.3") {
 		t.Error("after deleting one IP, new IP should be allowed")
 	}
 }
@@ -142,17 +151,20 @@ func TestLimitDispatcher_PerUserTCPAndUDPConcurrencyLifecycle(t *testing.T) {
 	// Same IP opens 40 TCP connections + 10 UDP sessions => 1 IP, 50 concurrent connections.
 	tcpLinks := make([]*transport.Link, 0, 40)
 	for i := 0; i < 40; i++ {
-		if ld.checkDeviceLimit(email, "198.51.100.7", true) {
+		if ld.checkDeviceLimit(email, "198.51.100.7") {
 			t.Fatalf("unexpected TCP reject at %d", i)
 		}
 		link := &transport.Link{Writer: &noopBufWriter{}}
-		ld.trackLink(link, email, "198.51.100.7", true)
+		ld.trackLink(link, email, "198.51.100.7")
 		tcpLinks = append(tcpLinks, link)
 	}
 	udpLinks := make([]*transport.Link, 0, 10)
 	for i := 0; i < 10; i++ {
+		if ld.checkDeviceLimit(email, "198.51.100.7") {
+			t.Fatalf("unexpected UDP reject at %d", i)
+		}
 		link := &transport.Link{Writer: &noopBufWriter{}}
-		ld.trackLink(link, email, "198.51.100.7", false)
+		ld.trackLink(link, email, "198.51.100.7")
 		udpLinks = append(udpLinks, link)
 	}
 
@@ -195,10 +207,106 @@ func TestLimitDispatcher_PerUserTCPAndUDPConcurrencyLifecycle(t *testing.T) {
 	}
 	ld.connStatsMu.Lock()
 	remainingUserConns := len(ld.userConns)
-	remainingUDPIPs := len(ld.udpIPs)
+	remainingActiveIPs := len(ld.activeIPs)
 	ld.connStatsMu.Unlock()
-	if remainingUserConns != 0 || remainingUDPIPs != 0 {
-		t.Fatalf("stale keys retained after drain: userConns=%d udpIPs=%d", remainingUserConns, remainingUDPIPs)
+	if remainingUserConns != 0 || remainingActiveIPs != 0 {
+		t.Fatalf("stale keys retained after drain: userConns=%d activeIPs=%d", remainingUserConns, remainingActiveIPs)
+	}
+}
+
+func TestLimitDispatcher_UDPCountsTowardDeviceLimitAndDynamicSwitch(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(77)
+
+	// Start unlimited with an existing connection from 1.1.1.1
+	ld.UpdateLimits(map[string]int{email: 77}, nil, nil)
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
+		t.Fatal("unlimited user should be allowed")
+	}
+	link1 := &transport.Link{Writer: &noopBufWriter{}}
+	ld.trackLink(link1, email, "1.1.1.1")
+
+	// Dynamically enforce device_limit = 2; existing 1.1.1.1 must still count!
+	ld.UpdateLimits(map[string]int{email: 77}, map[string]int{email: 2}, nil)
+	// Pure UDP from 2.2.2.2 takes slot 2
+	if ld.checkDeviceLimit(email, "2.2.2.2") {
+		t.Fatal("second IP over UDP should be allowed within limit=2")
+	}
+	link2 := &transport.Link{Writer: &noopBufWriter{}}
+	ld.trackLink(link2, email, "2.2.2.2")
+
+	// Pure UDP from 3.3.3.3 must now be rejected (limit=2 occupied by 1.1.1.1 + 2.2.2.2)
+	if !ld.checkDeviceLimit(email, "3.3.3.3") {
+		t.Fatal("third IP over UDP should be rejected when limit=2")
+	}
+
+	// Closing original link1 frees slot 1 so 3.3.3.3 is accepted
+	_ = common.Close(link1.Writer)
+	if ld.checkDeviceLimit(email, "3.3.3.3") {
+		t.Fatal("after closing first link, third IP should be allowed")
+	}
+	ld.delConn(email, "3.3.3.3")
+	_ = common.Close(link2.Writer)
+}
+
+func TestLimitDispatcher_FullLimitRejectsEveryNewIP(t *testing.T) {
+	for _, proto := range []string{"TCP", "UDP"} {
+		t.Run(proto, func(t *testing.T) {
+			ld := newTestDispatcher()
+			email := userEmail(77)
+			ld.UpdateLimits(map[string]int{email: 77}, map[string]int{email: 1}, nil)
+			if ld.checkDeviceLimit(email, "9.9.9.9") {
+				t.Fatal("first source must be admitted")
+			}
+			first := &transport.Link{Writer: &noopBufWriter{}}
+			ld.trackLink(first, email, "9.9.9.9")
+			for _, ip := range []string{"8.8.8.8", "7.7.7.7", "99.1.1.1"} {
+				if !ld.checkDeviceLimit(email, ip) {
+					t.Fatalf("full limit admitted new source %s", ip)
+				}
+			}
+			// Same IP may open another protocol without consuming another slot.
+			if ld.checkDeviceLimit(email, "9.9.9.9") {
+				t.Fatal("same source must retain its slot across TCP/UDP")
+			}
+			second := &transport.Link{Writer: &noopBufWriter{}}
+			ld.trackLink(second, email, "9.9.9.9")
+			_ = common.Close(first.Writer)
+			if !ld.checkDeviceLimit(email, "7.7.7.7") {
+				t.Fatal("closing one of two sessions must not free the source slot")
+			}
+			_ = common.Close(second.Writer)
+			if ld.checkDeviceLimit(email, "7.7.7.7") {
+				t.Fatal("draining the old source must free its slot")
+			}
+			ld.delConn(email, "7.7.7.7")
+			ips, counts, total := ld.GetConnectionState()
+			if len(ips) != 0 || len(counts) != 0 || total != 0 {
+				t.Fatalf("state did not drain: ips=%v counts=%v total=%d", ips, counts, total)
+			}
+		})
+	}
+}
+
+func TestLimitDispatcher_ConcurrentAdmissionCannotExceedLimit(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(77)
+	ld.UpdateLimits(map[string]int{email: 77}, map[string]int{email: 4}, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ip := fmt.Sprintf("198.51.100.%d", i+1)
+			if !ld.checkDeviceLimit(email, ip) {
+				ld.trackLink(&transport.Link{Writer: &noopBufWriter{}}, email, ip)
+			}
+		}(i)
+	}
+	wg.Wait()
+	ips, counts, total := ld.GetConnectionState()
+	if len(ips[77]) != 4 || counts[77] != 4 || total != 4 {
+		t.Fatalf("limit=4: ips=%v counts=%v total=%d", ips, counts, total)
 	}
 }
 
@@ -212,18 +320,18 @@ func (noopBufWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 func TestLimitDispatcher_ResetConns(t *testing.T) {
 	ld := newTestDispatcher()
 
-	ld.mu.Lock()
-	ld.limitedIPs["user@1"] = map[string]int{"1.1.1.1": 1}
-	ld.mu.Unlock()
+	ld.connStatsMu.Lock()
+	ld.activeIPs["user@1"] = map[string]int{"1.1.1.1": 1}
+	ld.connStatsMu.Unlock()
 	ld.connCount.Store(3)
 
 	ld.ResetConns()
 
-	ld.mu.RLock()
-	ipCount := len(ld.limitedIPs)
-	ld.mu.RUnlock()
+	ld.connStatsMu.Lock()
+	ipCount := len(ld.activeIPs)
+	ld.connStatsMu.Unlock()
 	if ipCount != 0 {
-		t.Error("limitedIPs should be empty after reset")
+		t.Error("activeIPs should be empty after reset")
 	}
 
 	if ld.connCount.Load() != 0 {
@@ -238,15 +346,15 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	// No device limit set for this user
 	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
 
-	// Should use fast path (sync.Map), no lock needed
+	// Should allow unlimited user
 	for i := 0; i < 100; i++ {
 		ip := "10.0.0." + string(rune('0'+i%10))
-		if ld.checkDeviceLimit(email, ip, true) {
+		if ld.checkDeviceLimit(email, ip) {
 			t.Errorf("unlimited user should always be allowed (ip=%s)", ip)
 		}
 	}
 
-	// Verify IPs are tracked in unlimitedIPs
+	// Verify IPs are tracked
 	aliveIPs, _, _ := ld.GetConnectionState()
 	if len(aliveIPs[1]) == 0 {
 		t.Error("should have tracked some IPs")
@@ -263,11 +371,11 @@ func TestLimitDispatcher_UnlimitedTCPHandoverNoIPLoss(t *testing.T) {
 	const ip = "198.51.100.99"
 
 	for round := 0; round < 5; round++ {
-		if ld.checkDeviceLimit(email, ip, true) {
+		if ld.checkDeviceLimit(email, ip) {
 			t.Fatalf("round %d: initial TCP rejected", round)
 		}
 		cur := &transport.Link{Writer: &noopBufWriter{}}
-		ld.trackLink(cur, email, ip, true)
+		ld.trackLink(cur, email, ip)
 
 		for step := 0; step < 200; step++ {
 			prev := cur
@@ -280,8 +388,8 @@ func TestLimitDispatcher_UnlimitedTCPHandoverNoIPLoss(t *testing.T) {
 			}()
 			go func() {
 				defer wg.Done()
-				ld.checkDeviceLimit(email, ip, true)
-				ld.trackLink(next, email, ip, true)
+				ld.checkDeviceLimit(email, ip)
+				ld.trackLink(next, email, ip)
 			}()
 			wg.Wait()
 			cur = next
@@ -303,14 +411,13 @@ func TestLimitDispatcher_UnlimitedTCPHandoverNoIPLoss(t *testing.T) {
 	}
 
 	ld.connStatsMu.Lock()
-	remUnlimited := len(ld.unlimitedIPs)
+	remActive := len(ld.activeIPs)
 	remConns := len(ld.userConns)
 	ld.connStatsMu.Unlock()
-	if remUnlimited != 0 || remConns != 0 {
-		t.Fatalf("expected zero retained keys after drain, got unlimitedIPs=%d userConns=%d", remUnlimited, remConns)
+	if remActive != 0 || remConns != 0 {
+		t.Fatalf("expected zero retained keys after drain, got activeIPs=%d userConns=%d", remActive, remConns)
 	}
 }
-
 
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
@@ -321,7 +428,7 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
 	link := &transport.Link{Reader: origReader, Writer: origWriter}
 
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(link, email, "1.1.1.1")
 
 	if link.Reader != origReader {
 		t.Fatal("trackLink must not replace link.Reader")
@@ -335,12 +442,12 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
 	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
-	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
 		t.Fatal("first connection should be allowed")
 	}
 
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(link, email, "1.1.1.1")
 
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("expected connCount=1 after tracking, got %d", got)
@@ -355,7 +462,403 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	if got := ld.connCount.Load(); got != 0 {
 		t.Fatalf("expected connCount=0 after close, got %d", got)
 	}
-	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+	if ld.checkDeviceLimit(email, "2.2.2.2") {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+type stubInnerDispatcher struct {
+	dispatchFn     func(ctx context.Context, dest xnet.Destination) (*transport.Link, error)
+	dispatchLinkFn func(ctx context.Context, dest xnet.Destination, link *transport.Link) error
+}
+
+func (s *stubInnerDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (s *stubInnerDispatcher) Start() error      { return nil }
+func (s *stubInnerDispatcher) Close() error      { return nil }
+func (s *stubInnerDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+	if s.dispatchFn != nil {
+		return s.dispatchFn(ctx, dest)
+	}
+	return &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}, nil
+}
+func (s *stubInnerDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+	if s.dispatchLinkFn != nil {
+		return s.dispatchLinkFn(ctx, dest, link)
+	}
+	return nil
+}
+
+func sessionCtxWithSource(email string, addr xnet.Address) context.Context {
+	si := &session.Inbound{
+		User: &protocol.MemoryUser{Email: email},
+		Source: xnet.Destination{
+			Network: xnet.Network_TCP,
+			Address: addr,
+			Port:    12345,
+		},
+	}
+	return session.ContextWithInbound(context.Background(), si)
+}
+
+func TestLimitDispatcher_IdentifyAndCheckNonIPAndMappedIPv6(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(5)
+	ld.UpdateLimits(map[string]int{email: 5}, map[string]int{email: 1}, nil)
+
+	// Nil source address must not panic or pollute activeIPs with "<nil>".
+	gotEmail, gotIP, _, err := ld.identifyAndCheck(sessionCtxWithSource(email, nil))
+	if err != nil || gotEmail != email || gotIP != "" {
+		t.Fatalf("nil addr: got (%q, %q, %v), want (%q, \"\", nil)", gotEmail, gotIP, err, email)
+	}
+
+	// Domain source address must not panic or pollute activeIPs.
+	gotEmail, gotIP, _, err = ld.identifyAndCheck(sessionCtxWithSource(email, xnet.DomainAddress("client.example.com")))
+	if err != nil || gotEmail != email || gotIP != "" {
+		t.Fatalf("domain addr: got (%q, %q, %v), want (%q, \"\", nil)", gotEmail, gotIP, err, email)
+	}
+
+	aliveIPs, _, _ := ld.GetConnectionState()
+	if len(aliveIPs) != 0 {
+		t.Fatalf("non-IP addresses must not occupy device slots, got %#v", aliveIPs)
+	}
+
+	// IPv4-mapped IPv6 (::ffff:192.0.2.10) and IPv4 (192.0.2.10) must normalize
+	// to the same canonical IPv4 string and share 1 device slot.
+	mappedIP := stdnet.ParseIP("::ffff:192.0.2.10")
+	_, gotIP, _, err = ld.identifyAndCheck(sessionCtxWithSource(email, xnet.IPAddress(mappedIP)))
+	if err != nil || gotIP != "192.0.2.10" {
+		t.Fatalf("mapped IPv6: got (%q, %v), want (\"192.0.2.10\", nil)", gotIP, err)
+	}
+	_, gotIP, _, err = ld.identifyAndCheck(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(192, 0, 2, 10))))
+	if err != nil || gotIP != "192.0.2.10" {
+		t.Fatalf("IPv4 same host with limit=1 must share slot, got (%q, %v)", gotIP, err)
+	}
+
+	// A genuinely different pure IPv6 address must be rejected when limit=1 is full.
+	if _, _, _, err := ld.identifyAndCheck(sessionCtxWithSource(email, xnet.IPAddress(stdnet.ParseIP("2001:db8::1")))); err == nil {
+		t.Fatal("second distinct IP (IPv6) must be rejected when limit=1 is occupied")
+	}
+
+	aliveIPs, _, _ = ld.GetConnectionState()
+	if len(aliveIPs[5]) != 1 || !aliveIPs[5]["192.0.2.10"] {
+		t.Fatalf("unexpected aliveIPs: %#v", aliveIPs)
+	}
+}
+
+func TestLimitDispatcher_DispatchRollbackOnErrorNilAndPanic(t *testing.T) {
+	dest := xnet.TCPDestination(xnet.IPAddress(stdnet.IPv4(8, 8, 8, 8)), 443)
+	email := userEmail(11)
+
+	t.Run("error", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchFn: func(context.Context, xnet.Destination) (*transport.Link, error) {
+				return nil, errors.New("boom")
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 11}, map[string]int{email: 1}, nil)
+
+		if _, err := ld.Dispatch(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest); err == nil {
+			t.Fatal("expected dispatch error")
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("error path leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+	})
+
+	t.Run("nil link", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchFn: func(context.Context, xnet.Destination) (*transport.Link, error) {
+				return nil, nil
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 11}, map[string]int{email: 1}, nil)
+
+		link, err := ld.Dispatch(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest)
+		if err != nil || link != nil {
+			t.Fatalf("got (%v, %v), want (nil, nil)", link, err)
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("nil link leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+	})
+
+	t.Run("panic", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchFn: func(context.Context, xnet.Destination) (*transport.Link, error) {
+				panic("inner dispatch panic")
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 11}, map[string]int{email: 1}, nil)
+
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_, _ = ld.Dispatch(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest)
+		}()
+		if !panicked {
+			t.Fatal("expected panic to propagate")
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("panic path leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+		if ld.checkDeviceLimit(email, "2.2.2.2") {
+			t.Fatal("slot must be available after panic rollback")
+		}
+	})
+}
+
+func TestLimitDispatcher_DispatchLinkNoLeak(t *testing.T) {
+	dest := xnet.TCPDestination(xnet.IPAddress(stdnet.IPv4(8, 8, 8, 8)), 443)
+	email := userEmail(12)
+
+	t.Run("normal return without writer close", func(t *testing.T) {
+		ld := newTestDispatcher()
+		var observedDuringCall int
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchLinkFn: func(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+				_, conns, total := ld.GetConnectionState()
+				if conns[12] != 1 || total != 1 {
+					t.Errorf("during DispatchLink got conns=%v total=%d, want 1/1", conns, total)
+				}
+				observedDuringCall = total
+				// Intentionally return nil without closing link.Writer.
+				return nil
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 12}, map[string]int{email: 1}, nil)
+
+		link := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+		if err := ld.DispatchLink(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest, link); err != nil {
+			t.Fatalf("DispatchLink error = %v", err)
+		}
+		if observedDuringCall != 1 {
+			t.Fatalf("observedDuringCall = %d, want 1", observedDuringCall)
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("normal DispatchLink leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+	})
+
+	t.Run("normal return with writer already closed is idempotent", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.UpdateLimits(map[string]int{email: 12}, map[string]int{email: 2}, nil)
+		// Keep a sibling active connection so any double-release would corrupt its counts.
+		if ld.checkDeviceLimit(email, "1.1.1.1") {
+			t.Fatal("sibling admit failed")
+		}
+		sibling := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+		ld.trackLink(sibling, email, "1.1.1.1")
+
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchLinkFn: func(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+				_ = common.Close(link.Writer)
+				common.Interrupt(link.Writer)
+				return nil
+			},
+		}
+		link := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+		if err := ld.DispatchLink(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest, link); err != nil {
+			t.Fatalf("DispatchLink error = %v", err)
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if !ips[12]["1.1.1.1"] || conns[12] != 1 || total != 1 {
+			t.Fatalf("double release corrupted sibling state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+		_ = common.Close(sibling.Writer)
+	})
+
+	t.Run("error return", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchLinkFn: func(context.Context, xnet.Destination, *transport.Link) error {
+				return errors.New("outbound failed")
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 12}, map[string]int{email: 1}, nil)
+
+		link := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+		if err := ld.DispatchLink(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest, link); err == nil {
+			t.Fatal("expected error")
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("error DispatchLink leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+	})
+
+	t.Run("panic", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchLinkFn: func(context.Context, xnet.Destination, *transport.Link) error {
+				panic("outbound panic")
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 12}, map[string]int{email: 1}, nil)
+
+		link := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_ = ld.DispatchLink(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest, link)
+		}()
+		if !panicked {
+			t.Fatal("expected panic to propagate")
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("panic DispatchLink leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+	})
+
+	t.Run("nil link", func(t *testing.T) {
+		ld := newTestDispatcher()
+		ld.innerDisp = &stubInnerDispatcher{
+			dispatchLinkFn: func(context.Context, xnet.Destination, *transport.Link) error {
+				return errors.New("nil link")
+			},
+		}
+		ld.UpdateLimits(map[string]int{email: 12}, map[string]int{email: 1}, nil)
+
+		if err := ld.DispatchLink(sessionCtxWithSource(email, xnet.IPAddress(stdnet.IPv4(1, 1, 1, 1))), dest, nil); err == nil {
+			t.Fatal("expected error")
+		}
+		ips, conns, total := ld.GetConnectionState()
+		if len(ips) != 0 || len(conns) != 0 || total != 0 {
+			t.Fatalf("nil link DispatchLink leaked state: ips=%v conns=%v total=%d", ips, conns, total)
+		}
+	})
+}
+
+func TestLimitDispatcher_ResetConnsGuardsLateClose(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(15)
+	ld.UpdateLimits(map[string]int{email: 15}, map[string]int{email: 2}, nil)
+
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
+		t.Fatal("admit failed")
+	}
+	oldLink := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+	ld.trackLink(oldLink, email, "1.1.1.1")
+
+	ld.ResetConns()
+
+	// Late close from pre-reset connection must not make connCount negative.
+	_ = common.Close(oldLink.Writer)
+	if got := ld.connCount.Load(); got != 0 {
+		t.Fatalf("connCount after late close = %d, want 0", got)
+	}
+
+	// Open a new connection after ResetConns and verify another stale close cannot corrupt it.
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
+		t.Fatal("post-reset admit failed")
+	}
+	curLink := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+	ld.trackLink(curLink, email, "1.1.1.1")
+
+	// Simulate an unclosed pre-reset link closing now.
+	ld.ResetConns()
+	if ld.checkDeviceLimit(email, "2.2.2.2") {
+		t.Fatal("second post-reset admit failed")
+	}
+	freshLink := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+	ld.trackLink(freshLink, email, "2.2.2.2")
+
+	_ = common.Close(curLink.Writer)
+
+	ips, conns, total := ld.GetConnectionState()
+	if !ips[15]["2.2.2.2"] || conns[15] != 1 || total != 1 {
+		t.Fatalf("stale close corrupted post-reset state: ips=%v conns=%v total=%d", ips, conns, total)
+	}
+	_ = common.Close(freshLink.Writer)
+}
+
+func TestLimitDispatcher_GetConnectionStateAtomicUnderConcurrentClose(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(21)
+	ld.UpdateLimits(map[string]int{email: 21}, nil, nil)
+
+	const workers = 16
+	const iters = 150
+	stop := make(chan struct{})
+	var readerWG sync.WaitGroup
+	errCh := make(chan string, 1)
+
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				ips, conns, total := ld.GetConnectionState()
+				if total < 0 {
+					select {
+					case errCh <- fmt.Sprintf("negative total connCount: %d", total):
+					default:
+					}
+					return
+				}
+				if conns[21] != total {
+					select {
+					case errCh <- fmt.Sprintf("torn snapshot: userConns[21]=%d != total=%d", conns[21], total):
+					default:
+					}
+					return
+				}
+				if conns[21] > 0 && len(ips[21]) == 0 {
+					select {
+					case errCh <- fmt.Sprintf("torn snapshot: userConns[21]=%d but aliveIPs empty", conns[21]):
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ip := fmt.Sprintf("198.51.100.%d", id+1)
+			for i := 0; i < iters; i++ {
+				if !ld.checkDeviceLimit(email, ip) {
+					link := &transport.Link{Reader: nopReader{}, Writer: &noopBufWriter{}}
+					ld.trackLink(link, email, ip)
+					_ = common.Close(link.Writer)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
+	}
+
+	ips, conns, total := ld.GetConnectionState()
+	if len(ips) != 0 || len(conns) != 0 || total != 0 {
+		t.Fatalf("state did not drain cleanly: ips=%v conns=%v total=%d", ips, conns, total)
 	}
 }
