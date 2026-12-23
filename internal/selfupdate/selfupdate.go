@@ -279,15 +279,38 @@ func run(cmd Command) (string, error) {
 		return "", fmt.Errorf("replace xbctl: %w", err)
 	}
 
-	// Recreate the /usr/bin/xbctl convenience symlink (best effort).
-	os.Remove("/usr/bin/xbctl")
-	os.Symlink(cliPath, "/usr/bin/xbctl")
+	EnsureCLILinks(cliPath)
 
 	newVersion := "unknown"
 	if out, err := exec.Command(binaryPath, "-v").CombinedOutput(); err == nil {
 		newVersion = strings.TrimSpace(string(out))
 	}
 	return newVersion, nil
+}
+
+// EnsureCLILinks is shared by CLI and panel upgrades. Leave unrelated
+// commands alone if the short name is already taken.
+func EnsureCLILinks(target string) {
+	for _, link := range []string{"/usr/bin/xbctl", "/usr/bin/xb"} {
+		if err := ensureCLILink(target, link); err != nil {
+			nlog.Core().Warn("could not create CLI shortcut", "path", link, "error", err)
+		}
+	}
+}
+
+func ensureCLILink(target, link string) error {
+	if dest, err := os.Readlink(link); err == nil {
+		if dest == target {
+			return nil
+		}
+		if filepath.Base(dest) != "xbctl" {
+			return os.ErrExist
+		}
+		if err := os.Remove(link); err != nil {
+			return err
+		}
+	}
+	return os.Symlink(target, link)
 }
 
 // resolveTargetVersion returns the concrete release tag the command targets.

@@ -96,7 +96,8 @@ sudo bash install.sh uninstall --purge --yes
 
 The purge flow stops and disables `xboard-node.service`, removes
 `/etc/systemd/system/xboard-node.service`, `/usr/local/bin/xboard-node`,
-`/usr/local/bin/xbctl`, `/usr/bin/xbctl`, and deletes `/etc/xboard-node`.
+`/usr/local/bin/xbctl`, `/usr/bin/xbctl`, the `/usr/bin/xb` shortcut and
+`/etc/xboard-node`.
 
 Verify removal:
 
@@ -104,6 +105,7 @@ Verify removal:
 systemctl status xboard-node --no-pager || true
 command -v xboard-node || true
 command -v xbctl || true
+command -v xb || true
 test ! -d /etc/xboard-node && echo "config removed"
 ```
 
@@ -138,15 +140,34 @@ journalctl -u xboard-node -n 80 --no-pager | grep "report pushed"
 
 ## xbctl
 
-Run `xbctl` after installation for help. Common commands:
+Run `xb` or `xbctl` in a terminal to open the Chinese management menu.
+Use `sudo xb` to change settings or manage the service. Press Ctrl+C while
+following logs to return to the menu. During binding, a blank token reuses
+an existing credential only when the panel URL and mode match and there is
+a single matching token. Uninstall requires typing `yes`.
+
+Menu option 10 applies the selected network profile immediately on supported
+hosts. The 1H1G preset also sets `gomemlimit: 450MiB` and `gogc: 75`.
+Switching to high bandwidth clears memory limits of 450 MiB or less. Disabling
+tuning removes the managed sysctl file and leaves live kernel values in place
+until reboot.
+
+The system service writes a local summary to `/run/xboard-node-status.json`
+for read-only access by other users. It includes the version, panel origins,
+instance identifiers, node or machine IDs and health ports. Configuration and
+credentials stay in the private installation directory.
+
+Use `xbctl menu` to launch the menu explicitly or `xbctl help` for command
+help. With redirected input or output, invoking `xbctl` without arguments
+continues to print English help.
 
 ```bash
 xbctl list                          # list all instances
 xbctl status                        # running status
 xbctl upgrade                        # upgrade to latest GitHub Release
 xbctl upgrade --version v1.0.3       # upgrade installed node to a specific release
-xbctl bind add-node --panel URL --token TOKEN --node-id 1
-xbctl bind add-machine --panel URL --token TOKEN --machine-id 1
+xbctl bind add-node --panel-url URL --token TOKEN --node-id 1
+xbctl bind add-machine --panel-url URL --token TOKEN --machine-id 1
 xbctl bind remove-node --panel URL --node-id 1
 xbctl service restart
 ```

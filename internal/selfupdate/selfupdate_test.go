@@ -14,6 +14,32 @@ import (
 	"time"
 )
 
+func TestCLILinkUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bin", "xbctl")
+	link := filepath.Join(dir, "xb")
+	if err := os.Symlink("/old/path/xbctl", link); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := ensureCLILink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if dest, err := os.Readlink(link); err != nil || dest != target {
+			t.Fatalf("xb points to %q: %v", dest, err)
+		}
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(link, []byte("other program"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureCLILink(target, link); !os.IsExist(err) {
+		t.Fatalf("must preserve an unrelated xb executable: %v", err)
+	}
+}
+
 func TestDownloadURL(t *testing.T) {
 	base := "https://example.com/releases"
 	cases := []struct {

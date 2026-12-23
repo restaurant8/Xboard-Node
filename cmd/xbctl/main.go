@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,19 +22,25 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/selfupdate"
 	"github.com/cedar2025/xboard-node/internal/systune"
+	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 )
 
-const (
+// Tests redirect the installation files to a private directory.
+var (
 	defaultConfigPath      = "/etc/xboard-node/config.yml"
 	defaultMetaPath        = "/etc/xboard-node/install-meta.json"
 	defaultCredentialsPath = "/etc/xboard-node/credentials.env"
-	defaultBinaryPath      = "/usr/local/bin/xboard-node"
-	defaultCLIPath         = "/usr/local/bin/xbctl"
-	serviceName            = "xboard-node.service"
-	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
-	defaultInstallRoot     = "/etc/xboard-node"
-	downloadBase           = "https://github.com/restaurant8/Xboard-Node/releases"
+	statusPath             = config.StatusPath
+)
+
+const (
+	defaultBinaryPath  = "/usr/local/bin/xboard-node"
+	defaultCLIPath     = "/usr/local/bin/xbctl"
+	serviceName        = "xboard-node.service"
+	serviceFilePath    = "/etc/systemd/system/xboard-node.service"
+	defaultInstallRoot = "/etc/xboard-node"
+	downloadBase       = "https://github.com/restaurant8/Xboard-Node/releases"
 )
 
 type instanceRow struct {
@@ -46,32 +53,33 @@ type instanceRow struct {
 }
 
 type fileRootConfig struct {
-	Log       *fileLogConfig     `yaml:"log,omitempty"`
-	Kernel    *fileKernelConfig  `yaml:"kernel,omitempty"`
-	Node      *fileNodeConfig    `yaml:"node,omitempty"`
-	WS        *config.WSConfig   `yaml:"ws,omitempty"`
+	Log       fileLogConfig      `yaml:"log,omitempty"`
+	Kernel    fileKernelConfig   `yaml:"kernel,omitempty"`
+	Node      fileNodeConfig     `yaml:"node,omitempty"`
+	WS        config.WSConfig    `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	Cert      *config.CertConfig `yaml:"cert,omitempty"`
+	Cert      config.CertConfig  `yaml:"cert,omitempty"`
 	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
-	ID         string             `yaml:"id,omitempty"`
-	Panel      filePanelConfig    `yaml:"panel"`
-	Node       *fileNodeConfig    `yaml:"node,omitempty"`
-	Kernel     fileKernelConfig   `yaml:"kernel"`
-	Log        fileLogConfig      `yaml:"log"`
-	Runtime    *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	HealthPort int                `yaml:"health_port,omitempty"`
-	Machine    *fileMachineConfig `yaml:"machine,omitempty"`
-	Standalone map[string]any     `yaml:"standalone,omitempty"`
-	Cert       *config.CertConfig `yaml:"cert,omitempty"`
-	WS         *config.WSConfig   `yaml:"ws,omitempty"`
-	Nodes      []config.NodeEntry `yaml:"nodes,omitempty"`
+	ID         string                   `yaml:"id,omitempty"`
+	Panel      filePanelConfig          `yaml:"panel"`
+	Node       fileNodeConfig           `yaml:"node,omitempty"`
+	Kernel     fileKernelConfig         `yaml:"kernel"`
+	Log        fileLogConfig            `yaml:"log"`
+	Runtime    *fileRuntimeConfig       `yaml:"runtime,omitempty"`
+	HealthPort int                      `yaml:"health_port,omitempty"`
+	Machine    *fileMachineConfig       `yaml:"machine,omitempty"`
+	Standalone *config.StandaloneConfig `yaml:"standalone,omitempty"`
+	Cert       config.CertConfig        `yaml:"cert,omitempty"`
+	WS         config.WSConfig          `yaml:"ws,omitempty"`
+	Nodes      []config.NodeEntry       `yaml:"nodes,omitempty"`
 }
 
 type filePanelConfig struct {
 	URL      string `yaml:"url"`
+	Token    string `yaml:"token,omitempty"`
 	TokenEnv string `yaml:"token_env,omitempty"`
 	NodeID   int    `yaml:"node_id,omitempty"`
 	NodeType string `yaml:"node_type,omitempty"`
@@ -79,6 +87,7 @@ type filePanelConfig struct {
 
 type fileMachineConfig struct {
 	MachineID int    `yaml:"machine_id"`
+	Token     string `yaml:"token,omitempty"`
 	TokenEnv  string `yaml:"token_env,omitempty"`
 }
 
@@ -105,18 +114,23 @@ type fileLogConfig struct {
 }
 
 type fileRuntimeConfig struct {
-	GoMemLimit  string `yaml:"gomemlimit,omitempty"`
-	GoGCPercent int    `yaml:"gogc,omitempty"`
+	GoMemLimit    string `yaml:"gomemlimit,omitempty"`
+	GoGCPercent   int    `yaml:"gogc,omitempty"`
+	SysctlTune    *bool  `yaml:"sysctl_tune,omitempty"`
+	SysctlProfile string `yaml:"sysctl_profile,omitempty"`
 }
 
-type instanceSummary struct {
-	ID         string `json:"id"`
-	PanelURL   string `json:"panel_url"`
-	Mode       string `json:"mode"`
-	NodeID     *int   `json:"node_id"`
-	MachineID  *int   `json:"machine_id"`
-	HealthPort int    `json:"health_port"`
+func fileRuntime(rt config.RuntimeConfig) *fileRuntimeConfig {
+	if rt == (config.RuntimeConfig{}) {
+		return nil
+	}
+	return &fileRuntimeConfig{
+		GoMemLimit: rt.GoMemLimit, GoGCPercent: rt.GoGCPercent,
+		SysctlTune: rt.SysctlTune, SysctlProfile: rt.SysctlProfile,
+	}
 }
+
+type instanceSummary = config.InstanceSummary
 
 type installMeta struct {
 	ConfigMode       string            `json:"config_mode"`
@@ -129,6 +143,9 @@ type installMeta struct {
 
 func loadInstallMeta(path string) (*installMeta, error) {
 	data, err := os.ReadFile(path)
+	if path == defaultMetaPath && os.IsPermission(err) && os.Geteuid() != 0 {
+		data, err = os.ReadFile(statusPath)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -148,10 +165,15 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
+		if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+			return runInteractiveMenu()
+		}
 		printUsage()
 		return nil
 	}
 	switch args[0] {
+	case "menu":
+		return runInteractiveMenu()
 	case "status":
 		return runStatus()
 	case "list":
@@ -363,6 +385,7 @@ func runBindAdd(mode string, args []string) error {
 		"--credentials-out", defaultCredentialsPath,
 		"--meta", defaultMetaPath,
 		"--install-root", defaultInstallRoot,
+		"--version", buildinfo.Version,
 	}
 	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
 	initArgs = append(initArgs, args...)
@@ -467,9 +490,7 @@ func runUpgrade(args []string) error {
 		return fmt.Errorf("replace xbctl: %w", err)
 	}
 
-	// Recreate /usr/bin/xbctl symlink
-	os.Remove("/usr/bin/xbctl")
-	os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
+	selfupdate.EnsureCLILinks(defaultCLIPath)
 
 	// Restart service
 	fmt.Println("Restarting service...")
@@ -559,9 +580,13 @@ func runUninstall(args []string) error {
 		runCommand("systemctl", "daemon-reload")
 	}
 
-	// Remove binaries
 	// Remove binaries and symlinks
-	for _, p := range []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl"} {
+	for _, p := range []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl", "/usr/bin/xb", statusPath} {
+		if p == "/usr/bin/xb" {
+			if target, _ := os.Readlink(p); target != defaultCLIPath {
+				continue
+			}
+		}
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
 		}
@@ -786,16 +811,23 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	if len(kept) == 0 {
 		// Last binding removed — stop the service to prevent crash-loop
 		root.Instances = nil
+		// A legacy panel URL would otherwise recreate the removed instance.
+		root.Panel = config.PanelConfig{}
+		root.Machine = nil
+		root.Nodes = nil
 		if err := writeRootConfig(defaultConfigPath, root); err != nil {
 			return err
 		}
-		if err := pruneCredentialKeys(defaultCredentialsPath, removed); err != nil {
+		if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
 			return err
 		}
 		if err := writeInstallMeta(defaultMetaPath, root); err != nil {
 			return err
 		}
-		runCommand("systemctl", "stop", serviceName)
+		if err := runCommand("systemctl", "stop", serviceName); err != nil {
+			return err
+		}
+		os.Remove(statusPath)
 		fmt.Printf("removed %d binding(s)\n", len(removed))
 		fmt.Println("All bindings removed. Service stopped.")
 		fmt.Println("Use 'xbctl bind add-node/add-machine' to add a new binding, or 'xbctl uninstall' to fully uninstall.")
@@ -807,7 +839,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	if err := writeRootConfig(defaultConfigPath, root); err != nil {
 		return err
 	}
-	if err := pruneCredentialKeys(defaultCredentialsPath, removed); err != nil {
+	if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
 		return err
 	}
 	if err := writeInstallMeta(defaultMetaPath, root); err != nil {
@@ -829,13 +861,6 @@ func loadWritableRootConfig(path string) (*config.RootConfig, error) {
 	if err := yaml.Unmarshal(data, rc); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if len(rc.Instances) == 0 {
-		legacy := &config.Config{}
-		if err := yaml.Unmarshal(data, legacy); err != nil {
-			return nil, fmt.Errorf("parse legacy config: %w", err)
-		}
-		rc.Config = *legacy
-	}
 	return rc, nil
 }
 
@@ -844,99 +869,52 @@ func normalizeRootInstances(root *config.RootConfig) []config.Config {
 		return append([]config.Config(nil), root.Instances...)
 	}
 	// Only treat legacy single-config mode if the embedded Config is valid
-	if root.Config.Panel.URL != "" {
+	if root.Config.Panel.URL != "" || root.IsStandalone() {
 		return []config.Config{root.Config}
 	}
 	return nil
 }
 
+func fileKernel(k config.KernelConfig) fileKernelConfig {
+	return fileKernelConfig{
+		Type: k.Type, ConfigDir: k.ConfigDir, LogLevel: k.LogLevel,
+		GeoDataDir: k.GeoDataDir, CustomConfig: k.CustomConfig,
+		CustomRoute: k.CustomRoute, CustomOut: k.CustomOutbound,
+	}
+}
+
 func writeRootConfig(path string, root *config.RootConfig) error {
-	instances := root.Instances
-	if len(instances) == 0 && root.Config.Panel.URL != "" {
-		instances = []config.Config{root.Config}
-	}
-	out := fileRootConfig{Instances: make([]fileInstance, 0, len(instances))}
-
-	// Preserve top-level shared settings so instances can inherit them.
+	instances := normalizeRootInstances(root)
 	p := &root.Config
-	if p.Log.Level != "" || p.Log.Output != "" {
-		out.Log = &fileLogConfig{Level: p.Log.Level, Output: p.Log.Output}
+	out := fileRootConfig{
+		Log: fileLogConfig(p.Log), Kernel: fileKernel(p.Kernel),
+		Node: fileNodeConfig(p.Node), WS: p.WS, Cert: p.Cert,
+		Runtime:   fileRuntime(p.Runtime),
+		Instances: make([]fileInstance, 0, len(instances)),
 	}
-	if p.Kernel.Type != "" || p.Kernel.LogLevel != "" {
-		out.Kernel = &fileKernelConfig{Type: p.Kernel.Type, LogLevel: p.Kernel.LogLevel}
-	}
-	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
-		out.Node = &fileNodeConfig{
-			PushInterval:         p.Node.PushInterval,
-			PullInterval:         p.Node.PullInterval,
-			TrackInterval:        p.Node.TrackInterval,
-			DeviceReportInterval: p.Node.DeviceReportInterval,
-		}
-	}
-	if p.Runtime.GoMemLimit != "" || p.Runtime.GoGCPercent != 0 {
-		out.Runtime = &fileRuntimeConfig{GoMemLimit: p.Runtime.GoMemLimit, GoGCPercent: p.Runtime.GoGCPercent}
-	}
-	if p.WS.StatusInterval != 0 || p.WS.HandshakeTimeout != 0 || p.WS.BackoffInitial != 0 {
-		out.WS = &p.WS
-	}
-	if p.Cert.CertMode != "" || p.Cert.Domain != "" || p.Cert.CertFile != "" || p.Cert.AutoTLS {
-		out.Cert = &p.Cert
-	}
-
 	for _, inst := range instances {
 		fi := fileInstance{
 			ID: inst.InstanceID,
 			Panel: filePanelConfig{
-				URL:      inst.Panel.URL,
-				TokenEnv: inst.Panel.TokenEnv,
-				NodeID:   inst.Panel.NodeID,
-				NodeType: inst.Panel.NodeType,
+				URL: inst.Panel.URL, Token: inst.Panel.Token, TokenEnv: inst.Panel.TokenEnv,
+				NodeID: inst.Panel.NodeID, NodeType: inst.Panel.NodeType,
 			},
-			Kernel: fileKernelConfig{
-				Type:         inst.Kernel.Type,
-				ConfigDir:    inst.Kernel.ConfigDir,
-				LogLevel:     inst.Kernel.LogLevel,
-				GeoDataDir:   inst.Kernel.GeoDataDir,
-				CustomConfig: inst.Kernel.CustomConfig,
-				CustomRoute:  inst.Kernel.CustomRoute,
-				CustomOut:    inst.Kernel.CustomOutbound,
-			},
-			Log: fileLogConfig{
-				Level:  inst.Log.Level,
-				Output: inst.Log.Output,
-			},
+			Kernel:     fileKernel(inst.Kernel),
+			Log:        fileLogConfig(inst.Log),
+			Node:       fileNodeConfig(inst.Node),
+			Runtime:    fileRuntime(inst.Runtime),
 			HealthPort: inst.HealthPort,
+			Standalone: inst.Standalone,
+			Cert:       inst.Cert, WS: inst.WS, Nodes: inst.Nodes,
 		}
-		if !inst.IsMachineMode() && (inst.Node.PushInterval != 0 || inst.Node.PullInterval != 0 || inst.Node.TrackInterval != 0 || inst.Node.DeviceReportInterval != 0) {
-			fi.Node = &fileNodeConfig{
-				PushInterval:         inst.Node.PushInterval,
-				PullInterval:         inst.Node.PullInterval,
-				TrackInterval:        inst.Node.TrackInterval,
-				DeviceReportInterval: inst.Node.DeviceReportInterval,
-			}
-		}
-		if inst.Runtime.GoMemLimit != "" || inst.Runtime.GoGCPercent != 0 {
-			fi.Runtime = &fileRuntimeConfig{
-				GoMemLimit:  inst.Runtime.GoMemLimit,
-				GoGCPercent: inst.Runtime.GoGCPercent,
-			}
-		}
-		if inst.IsMachineMode() && inst.Machine != nil {
+		if inst.IsMachineMode() {
 			fi.Machine = &fileMachineConfig{
 				MachineID: inst.Machine.MachineID,
+				Token:     inst.Machine.Token,
 				TokenEnv:  inst.Machine.TokenEnv,
 			}
 			fi.Panel.NodeID = 0
 			fi.Panel.NodeType = ""
-		}
-		if inst.Cert.CertMode != "" || inst.Cert.Domain != "" || inst.Cert.CertFile != "" || inst.Cert.AutoTLS {
-			fi.Cert = &inst.Cert
-		}
-		if inst.WS.StatusInterval != 0 || inst.WS.HandshakeTimeout != 0 || inst.WS.BackoffInitial != 0 {
-			fi.WS = &inst.WS
-		}
-		if len(inst.Nodes) > 0 {
-			fi.Nodes = inst.Nodes
 		}
 		out.Instances = append(out.Instances, fi)
 	}
@@ -947,7 +925,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	return os.WriteFile(path, data, 0o600)
 }
 
-func pruneCredentialKeys(path string, removed []config.Config) error {
+func pruneCredentialKeys(path string, removed, remaining []config.Config) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -964,6 +942,12 @@ func pruneCredentialKeys(path string, removed []config.Config) error {
 			if env := strings.TrimSpace(inst.Machine.TokenEnv); env != "" {
 				removeKeys[env] = struct{}{}
 			}
+		}
+	}
+	for _, inst := range remaining {
+		delete(removeKeys, inst.Panel.TokenEnv)
+		if inst.Machine != nil {
+			delete(removeKeys, inst.Machine.TokenEnv)
 		}
 	}
 	lines := strings.Split(string(data), "\n")
@@ -1082,7 +1066,11 @@ func printRows(rows []instanceRow, output string) error {
 }
 
 func systemctlState() string {
-	cmd := exec.Command("systemctl", "is-active", serviceName)
+	return systemctlStateContext(context.Background())
+}
+
+func systemctlStateContext(ctx context.Context) string {
+	cmd := exec.CommandContext(ctx, "systemctl", "is-active", serviceName)
 	out, err := cmd.CombinedOutput()
 	state := strings.TrimSpace(string(out))
 	if state != "" {
@@ -1099,6 +1087,10 @@ func healthStatus() string {
 }
 
 func instanceAwareHealth() string {
+	return instanceAwareHealthContext(context.Background())
+}
+
+func instanceAwareHealthContext(ctx context.Context) string {
 	port := 0
 	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
 		for _, inst := range meta.Instances {
@@ -1130,7 +1122,11 @@ func instanceAwareHealth() string {
 	}
 	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "down"
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "down"
 	}
@@ -1238,6 +1234,7 @@ func runConfigInit(args []string) error {
 		machineID      int
 		kernelType     string
 		healthPort     int
+		healthPortSet  bool
 		gomemlimit     string
 		gogc           int
 		installRoot    string
@@ -1298,6 +1295,7 @@ func runConfigInit(args []string) error {
 				return fmt.Errorf("invalid --health-port: %w", err)
 			}
 			healthPort = v
+			healthPortSet = true
 		case "--gomemlimit":
 			i++
 			gomemlimit = args[i]
@@ -1388,7 +1386,9 @@ func runConfigInit(args []string) error {
 	if configIn != "" {
 		if loaded, loadErr := loadWritableRootConfig(configIn); loadErr == nil {
 			root = loaded
-			hasExisting = len(root.Instances) > 0 || root.Config.Panel.URL != "" || root.Config.Kernel.Type != ""
+			hasExisting = len(root.Instances) > 0 || root.Config.Panel.URL != "" || root.IsStandalone()
+		} else if !errors.Is(loadErr, os.ErrNotExist) {
+			return loadErr
 		}
 	}
 
@@ -1419,7 +1419,23 @@ func runConfigInit(args []string) error {
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
-			instances[i] = inst
+			// Rebinding updates credentials without discarding settings that
+			// the wizard did not ask about.
+			existing.Panel = inst.Panel
+			existing.Machine = inst.Machine
+			if kernelType != "" {
+				existing.Kernel.Type = kernelType
+			}
+			if healthPortSet {
+				existing.HealthPort = healthPort
+			}
+			if gomemlimit != "" {
+				existing.Runtime.GoMemLimit = gomemlimit
+			}
+			if gogc > 0 {
+				existing.Runtime.GoGCPercent = gogc
+			}
+			instances[i] = existing
 			replaced = true
 			break
 		}
@@ -1460,26 +1476,35 @@ func runConfigInit(args []string) error {
 	return nil
 }
 
-// mergeCredentials reads existing key=value credentials, adds/replaces
-// the given key, and writes the result preserving insertion order.
-func mergeCredentials(srcPath, dstPath, key, value string) error {
+func readCredentials(path string) (map[string]string, []string, error) {
 	entries := make(map[string]string)
 	var order []string
-	if srcPath != "" {
-		data, err := os.ReadFile(srcPath)
-		if err == nil {
-			for _, raw := range strings.Split(string(data), "\n") {
-				line := strings.TrimSpace(raw)
-				if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
-					continue
-				}
-				k, v, _ := strings.Cut(line, "=")
-				if _, exists := entries[k]; !exists {
-					order = append(order, k)
-				}
-				entries[k] = v
-			}
+	if path == "" {
+		return entries, order, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	for raw := range strings.SplitSeq(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.HasPrefix(line, "#") {
+			continue
 		}
+		if _, exists := entries[k]; !exists {
+			order = append(order, k)
+		}
+		entries[k] = v
+	}
+	return entries, order, nil
+}
+
+// mergeCredentials preserves insertion order while adding or replacing one key.
+func mergeCredentials(srcPath, dstPath, key, value string) error {
+	entries, order, err := readCredentials(srcPath)
+	if err != nil {
+		return fmt.Errorf("read credentials: %w", err)
 	}
 	if _, exists := entries[key]; !exists {
 		order = append(order, key)

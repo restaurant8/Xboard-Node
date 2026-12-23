@@ -92,6 +92,24 @@ load_health_port_from_config() {
     fi
 }
 
+install_cli_links() {
+    ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+    local dest
+    dest=$(readlink /usr/bin/xb 2>/dev/null || true)
+    if [[ ! -e /usr/bin/xb && ! -L /usr/bin/xb ]] || [[ "${dest##*/}" == xbctl ]]; then
+        ln -sf "$CLI_PATH" /usr/bin/xb 2>/dev/null || true
+    else
+        log_warn "Keeping existing /usr/bin/xb. Use xbctl for the menu."
+    fi
+}
+
+remove_cli_links() {
+    rm -f /usr/bin/xbctl 2>/dev/null || true
+    if [[ "$(readlink /usr/bin/xb 2>/dev/null || true)" == "$CLI_PATH" ]]; then
+        rm -f /usr/bin/xb 2>/dev/null || true
+    fi
+}
+
 rollback_install() {
     log_warn "Rolling back installation"
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
@@ -119,6 +137,8 @@ rollback_install() {
             install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
         else
             rm -f "$CLI_PATH"
+            remove_cli_links
+            rm -f /run/xboard-node-status.json 2>/dev/null || true
         fi
         if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
             install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
@@ -698,7 +718,7 @@ install_staged_files() {
         install -m 755 "$0" "$INSTALLER_COPY_PATH"
     fi
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
-    ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+    install_cli_links
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
@@ -766,7 +786,7 @@ perform_install() {
     if [ "$HEALTH_ENABLED" -eq 1 ]; then
         log_info "Health: http://127.0.0.1:${HEALTH_PORT}/healthz"
     fi
-    log_info "CLI: ${CLI_PATH}  (run '${CLI_PATH} list' if xbctl is not in PATH)"
+    log_info "CLI: ${CLI_PATH}  (run 'sudo xbctl' for the interactive menu)"
 }
 
 perform_upgrade() {
@@ -784,7 +804,7 @@ perform_upgrade() {
     backup_existing_state
     install -m 755 "$TMP_DIR/xboard-node" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
-    ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+    install_cli_links
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
     systemctl restart "$SERVICE_NAME"
@@ -818,7 +838,8 @@ perform_uninstall() {
     fi
     rm -f "$BINARY_PATH"
     rm -f "$CLI_PATH"
-    rm -f /usr/bin/xbctl 2>/dev/null || true
+    remove_cli_links
+    rm -f /run/xboard-node-status.json 2>/dev/null || true
     if [ "$PURGE" -eq 1 ]; then
         rm -rf "$INSTALL_ROOT"
         log_info "Removed ${INSTALL_ROOT}"

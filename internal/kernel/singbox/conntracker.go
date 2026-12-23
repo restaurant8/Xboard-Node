@@ -765,8 +765,26 @@ func waitLimiterTokens(ctx context.Context, lim *rate.Limiter, n int) error {
 		}
 		resv := lim.ReserveN(now, chunk)
 		if !resv.OK() {
-			// The user's burst can shrink between Burst and ReserveN.
-			continue
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Retry once only if the burst shrank between Burst and ReserveN.
+			newBurst := lim.Burst()
+			if newBurst <= 0 || newBurst >= chunk {
+				return nil
+			}
+			chunk = newBurst
+			now = time.Now()
+			resv = lim.ReserveN(now, chunk)
+			if !resv.OK() {
+				return ctx.Err()
+			}
+		}
+		// An exhausted zero-rate bucket can accept a reservation with an
+		// infinite delay. Compare at reservation time before the delay decays.
+		if resv.DelayFrom(now) == rate.InfDuration {
+			resv.Cancel()
+			return ctx.Err()
 		}
 		n -= chunk
 		delay := resv.Delay()

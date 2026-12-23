@@ -4,12 +4,12 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -45,11 +45,8 @@ func main() {
 	}
 	config.InitLogger(instances[0].Log)
 
-	// Apply runtime memory tuning before anything else allocates.
+	captureRuntimeBaseline()
 	applyRuntimeConfig(instances[0].Runtime)
-
-	// Kernel network tuning (BBR, buffers). Runs once at startup so nodes pick
-	// it up right after a self-update relaunch; never blocks startup.
 	systune.ApplyProfile(instances[0].Runtime.SysctlTuneEnabled(), instances[0].Runtime.SysctlProfile)
 
 	runWithReload(rootCfg, *configPath)
@@ -214,6 +211,11 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			startHealth(instances[0].HealthPort)
 		}
 
+		if configPath == "/etc/xboard-node/config.yml" && os.Geteuid() == 0 {
+			if err := config.WriteStatus(config.StatusPath, buildinfo.Version, instances); err != nil {
+				nlog.Core().Warn("cannot publish local instance status", "error", err)
+			}
+		}
 		ready.start(ctx, instances)
 		errCh := make(chan error, 1)
 		doneCh := make(chan struct{})
@@ -295,69 +297,50 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		}
 		config.InitLogger(newInstances[0].Log)
 		applyRuntimeConfig(newInstances[0].Runtime)
+		systune.ApplyProfile(newInstances[0].Runtime.SysctlTuneEnabled(), newInstances[0].Runtime.SysctlProfile)
 		root = newRoot
 		nlog.Core().Info("reload complete, services restarting with new config")
 	}
 }
 
-// applyRuntimeConfig wires up Go runtime memory limits from the config file.
-// Both settings can also be overridden by environment variables (GOMEMLIMIT /
-// GOGC) — the env vars take precedence because Go's runtime reads them before
-// we can call these functions, but we set them here for completeness and so
-// the values are logged.
-func applyRuntimeConfig(rt config.RuntimeConfig) {
-	// GOGC
-	if rt.GoGCPercent > 0 {
-		prev := debug.SetGCPercent(rt.GoGCPercent)
-		nlog.Core().Info("runtime: GOGC set", "gogc", rt.GoGCPercent, "prev", prev)
-	}
+var (
+	initGOGC           = 100
+	initMemLimit int64 = math.MaxInt64
+)
 
-	// GOMEMLIMIT — parse human-readable size string (e.g. "30MiB")
-	if rt.GoMemLimit != "" {
-		limit, err := parseMemLimit(rt.GoMemLimit)
-		if err != nil {
-			nlog.Core().Warn("runtime: invalid gomemlimit, ignoring", "value", rt.GoMemLimit, "error", err)
-		} else {
-			prev := debug.SetMemoryLimit(limit)
-			nlog.Core().Info("runtime: GOMEMLIMIT set",
-				"limit", rt.GoMemLimit,
-				"bytes", limit,
-				"prev_bytes", prev,
-			)
-		}
+// Capture the runtime's environment-derived settings once, before applying
+// any file overrides. Reloads must never capture the previous profile.
+func captureRuntimeBaseline() {
+	initGOGC = debug.SetGCPercent(100)
+	debug.SetGCPercent(initGOGC)
+	if os.Getenv("GOGC") == "" {
+		initGOGC = 100
 	}
+	initMemLimit = debug.SetMemoryLimit(math.MaxInt64)
+	debug.SetMemoryLimit(initMemLimit)
 }
 
-// parseMemLimit converts a human-readable size string to bytes.
-// Supported suffixes: B, KiB, MiB, GiB, TiB (case-insensitive).
-func parseMemLimit(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	suffixes := []struct {
-		suffix string
-		mult   int64
-	}{
-		{"TiB", 1 << 40},
-		{"GiB", 1 << 30},
-		{"MiB", 1 << 20},
-		{"KiB", 1 << 10},
-		{"B", 1},
+// Removing a file override restores the process's startup setting.
+func applyRuntimeConfig(rt config.RuntimeConfig) {
+	gc := rt.GoGCPercent
+	if gc <= 0 {
+		gc = initGOGC
 	}
-	upper := strings.ToUpper(s)
-	for _, sf := range suffixes {
-		if strings.HasSuffix(upper, strings.ToUpper(sf.suffix)) {
-			numStr := strings.TrimSuffix(upper, strings.ToUpper(sf.suffix))
-			numStr = strings.TrimSpace(numStr)
-			var n int64
-			if _, err := fmt.Sscanf(numStr, "%d", &n); err != nil {
-				return 0, fmt.Errorf("parse number %q: %w", numStr, err)
-			}
-			return n * sf.mult, nil
+	if prev := debug.SetGCPercent(gc); prev != gc {
+		nlog.Core().Info("runtime: GOGC set", "gogc", gc, "prev", prev)
+	}
+
+	limit, label := initMemLimit, "startup"
+	if rt.GoMemLimit != "" {
+		var err error
+		limit, err = config.ParseMemLimit(rt.GoMemLimit)
+		if err != nil {
+			nlog.Core().Warn("runtime: invalid gomemlimit, ignoring", "value", rt.GoMemLimit, "error", err)
+			return
 		}
+		label = rt.GoMemLimit
 	}
-	// No suffix: treat as raw bytes.
-	var n int64
-	if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
-		return 0, fmt.Errorf("unrecognised size format %q", s)
+	if prev := debug.SetMemoryLimit(limit); prev != limit {
+		nlog.Core().Info("runtime: GOMEMLIMIT set", "limit", label, "bytes", limit, "prev_bytes", prev)
 	}
-	return n, nil
 }

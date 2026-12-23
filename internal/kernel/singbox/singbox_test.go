@@ -251,6 +251,32 @@ func TestWaitLimitReturnsOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestWaitLimiterTokensExhaustedZeroRate(t *testing.T) {
+	lim := rate.NewLimiter(0, 8)
+	if !lim.AllowN(time.Now(), 8) {
+		t.Fatal("expected the initial burst to be available")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- waitLimiterTokens(ctx, lim, 16) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("exhausted zero-rate limiter: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exhausted zero-rate limiter did not return")
+	}
+	if tokens := lim.Tokens(); tokens != 0 {
+		t.Fatalf("unfulfillable reservation left a balance of %g", tokens)
+	}
+	cancel()
+	if err := waitLimiterTokens(ctx, lim, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled zero-rate wait returned %v", err)
+	}
+}
+
 func TestTrafficStatsBoundedUnderKeyExplosion(t *testing.T) {
 	tracker := NewConnTracker(0)
 	tracker.SetTrafficStatsEnabled(true)
