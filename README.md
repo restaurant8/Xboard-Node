@@ -279,19 +279,23 @@ Legacy single-panel config is fully compatible. Appending bindings auto-migrates
 
 ### Kernel Network Tuning (automatic)
 
-On startup the node applies kernel network tuning automatically: BBR congestion
-control with the fq qdisc (when the kernel supports it), 16MB TCP/UDP socket
-buffer ceilings (needed for QUIC protocols like Hysteria2/TUIC on fat links),
-and TCP Fast Open. The profile is persisted to
-`/etc/sysctl.d/99-xboard-node.conf` so it survives reboots, and is re-checked
-idempotently on every start — so existing nodes pick it up right after a
-panel-issued self-update.
+At startup on a Linux host running as root outside containers, the node
+configures TCP Fast Open, socket buffers, and BBR with fq when available.
+It sets the listen and SYN backlogs to 8192, FIN timeout to 15 seconds and
+TCP TIME_WAIT reuse to 1 where the corresponding kernel settings exist.
+It writes `/etc/sysctl.d/99-xboard-node.conf` and applies the settings live.
 
-It only runs on Linux, as root, outside containers. To opt out:
+The default `auto` profile uses 4 MiB socket buffer ceilings when
+`/proc/meminfo` reports up to 1.5 GiB of RAM. Larger hosts and hosts with
+unknown memory use 16 MiB. Set `sysctl_profile` to `lowmem` or `highbw`
+to force 4 MiB or 16 MiB respectively. These settings affect the entire
+host. In a multi-instance file, the first instance's effective runtime
+settings apply to the process.
 
 ```yaml
 runtime:
-  sysctl_tune: false
+  sysctl_tune: true  # set to false to skip tuning at startup
+  sysctl_profile: auto
 ```
 
 Deleting `/etc/sysctl.d/99-xboard-node.conf` (or `xbctl uninstall`) reverts the

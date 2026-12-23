@@ -1,6 +1,11 @@
 # Xboard Node Configuration
 # Top-level settings are inherited by all instances. Instance overrides take precedence.
 
+# Host-wide runtime settings use the first instance's effective configuration.
+# runtime:
+#   sysctl_tune: true
+#   sysctl_profile: auto   # auto, lowmem (4 MiB) or highbw (16 MiB)
+
 # ── Single node (simplest) ──
 # panel:
 #   url: "https://panel.example.com"

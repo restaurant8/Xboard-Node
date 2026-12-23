@@ -54,7 +54,8 @@ type SingBox struct {
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
-	speedLimitFunc func(string) *rate.Limiter
+	speedLimitFunc            func(string) *rate.Limiter
+	directionalSpeedLimitFunc func(string) (up, down *rate.Limiter)
 
 	// deviceLimitFunc resolves a user UUID to (limit, hasLimit) for gate-keeping.
 	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
@@ -149,6 +150,9 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.connTracker.SetTrafficStatsEnabled(s.trafficStatsEnabled)
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
+	}
+	if s.directionalSpeedLimitFunc != nil {
+		s.connTracker.SetDirectionalSpeedLimitFunc(s.directionalSpeedLimitFunc)
 	}
 	if s.deviceLimitFunc != nil {
 		s.connTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
@@ -426,6 +430,16 @@ func (s *SingBox) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 	s.speedLimitFunc = fn
 	if s.connTracker != nil {
 		s.connTracker.SetSpeedLimitFunc(fn)
+	}
+}
+
+// SetDirectionalSpeedLimitFunc installs independent upload and download lookups.
+func (s *SingBox) SetDirectionalSpeedLimitFunc(fn func(string) (up, down *rate.Limiter)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.directionalSpeedLimitFunc = fn
+	if s.connTracker != nil {
+		s.connTracker.SetDirectionalSpeedLimitFunc(fn)
 	}
 }
 

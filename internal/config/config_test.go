@@ -327,7 +327,6 @@ kernel:
 	}
 }
 
-
 func TestLoadRoot_LegacyConfigNormalizesToSingleInstance(t *testing.T) {
 	path := writeTemp(t, `
 panel:
@@ -471,6 +470,25 @@ instances:
 	}
 	if inst1.Kernel.Type != "xray" {
 		t.Errorf("inst1 kernel.type: got %q, want %q", inst1.Kernel.Type, "xray")
+	}
+}
+
+func TestLoadRootInheritsSysctlDefaults(t *testing.T) {
+	root, err := LoadRoot(writeTemp(t, `
+runtime: {sysctl_tune: false, sysctl_profile: lowmem}
+instances:
+  - panel: {url: "https://example.com", token: t, node_id: 1}
+  - panel: {url: "https://example.com", token: t, node_id: 2}
+    runtime: {sysctl_tune: true, sysctl_profile: highbw}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt := root.Instances[0].Runtime; rt.SysctlTuneEnabled() || rt.SysctlProfile != "lowmem" {
+		t.Fatalf("runtime defaults lost: %+v", rt)
+	}
+	if rt := root.Instances[1].Runtime; !rt.SysctlTuneEnabled() || rt.SysctlProfile != "highbw" {
+		t.Fatalf("runtime override lost: %+v", rt)
 	}
 }
 

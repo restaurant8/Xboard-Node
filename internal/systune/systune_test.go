@@ -38,11 +38,12 @@ func setupFakeSystem(t *testing.T, availCC string) (procDir, conf string) {
 		t.Fatal(err)
 	}
 
-	origConf, origProc := confPath, procSysDir
+	origConf, origProc, origMemInfo := confPath, procSysDir, memInfoPath
 	origDocker, origPodman, origCgroup := dockerEnvPath, containerEnv, cgroupPath
 	origGoos, origEuid, origModprobe := goosFn, euidFn, modprobeBBR
 	confPath = conf
 	procSysDir = procDir
+	memInfoPath = filepath.Join(root, "proc", "meminfo")
 	dockerEnvPath = filepath.Join(root, "nonexistent-dockerenv")
 	containerEnv = filepath.Join(root, "nonexistent-containerenv")
 	cgroupPath = filepath.Join(root, "nonexistent-cgroup")
@@ -50,11 +51,62 @@ func setupFakeSystem(t *testing.T, availCC string) (procDir, conf string) {
 	euidFn = func() int { return 0 }
 	modprobeBBR = func() error { return os.ErrNotExist }
 	t.Cleanup(func() {
-		confPath, procSysDir = origConf, origProc
+		confPath, procSysDir, memInfoPath = origConf, origProc, origMemInfo
 		dockerEnvPath, containerEnv, cgroupPath = origDocker, origPodman, origCgroup
 		goosFn, euidFn, modprobeBBR = origGoos, origEuid, origModprobe
 	})
 	return procDir, conf
+}
+
+func TestApplyLowMemoryAutoProfile(t *testing.T) {
+	procDir, conf := setupFakeSystem(t, "bbr")
+	if err := os.WriteFile(memInfoPath, []byte("MemTotal: 1004544 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range optionalSettings[:2] {
+		if err := os.WriteFile(s.path(), []byte("0"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	Apply(true)
+	data, err := os.ReadFile(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []setting{
+		{"net.core.rmem_max", "4194304"}, {"net.core.wmem_max", "4194304"},
+		{"net.ipv4.tcp_rmem", "4096 65536 4194304"}, {"net.ipv4.tcp_wmem", "4096 65536 4194304"},
+		{"net.ipv4.tcp_fastopen", "3"}, {"net.core.somaxconn", "8192"}, {"net.ipv4.tcp_max_syn_backlog", "8192"},
+	} {
+		if got := readProc(t, procDir, s.key); got != s.value || !strings.Contains(string(data), s.key+" = "+s.value+"\n") {
+			t.Errorf("expected %s = %s in proc and profile, got %q and %s", s.key, s.value, got, data)
+		}
+	}
+	for _, s := range optionalSettings[2:] {
+		if _, err := os.Stat(s.path()); !os.IsNotExist(err) || strings.Contains(string(data), s.key) {
+			t.Errorf("unavailable setting %s should be skipped", s.key)
+		}
+	}
+}
+
+func TestApplyExplicitProfileOverride(t *testing.T) {
+	procDir, _ := setupFakeSystem(t, "bbr")
+	for _, tc := range []struct{ memory, profile, want string }{
+		{"1004544 kB", "highbw", "16777216"},
+		{"4194304 kB", "lowmem", "4194304"},
+		{"1572864 kB", "", "4194304"},
+		{"1572865 kB", "auto", "16777216"},
+		{"bad kB", "auto", "16777216"},
+		{"12 MB", "auto", "16777216"},
+	} {
+		if err := os.WriteFile(memInfoPath, []byte("MemTotal: "+tc.memory+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ApplyProfile(true, tc.profile)
+		if got := readProc(t, procDir, "net.core.rmem_max"); got != tc.want {
+			t.Errorf("memory=%q profile=%q: got %s, want %s", tc.memory, tc.profile, got, tc.want)
+		}
+	}
 }
 
 func readProc(t *testing.T, procDir, key string) string {

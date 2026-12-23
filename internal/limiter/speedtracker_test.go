@@ -145,3 +145,32 @@ func TestSpeedTracker_UpdateBuckets_LogCallbackMayCallLimitedUserCount(t *testin
 		t.Fatal("deadlock: UpdateBuckets did not finish (log callback vs RWMutex)")
 	}
 }
+
+func TestSpeedTrackerDirectionalLimits(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	update := func(speed int) {
+		l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: speed}})
+		st.UpdateBuckets()
+	}
+	update(3)
+	if !st.hasConfiguredLimits.Load() || st.LimitedUserCount() != 0 {
+		t.Fatal("configured limits should be available before the first connection")
+	}
+	up, down := st.GetLimiters("u1")
+	if up == nil || down == nil || up == down || down != st.GetLimiter("u1") {
+		t.Fatal("expected independent shared buckets and legacy download lookup")
+	}
+	if !down.AllowN(time.Now(), down.Burst()) || !up.AllowN(time.Now(), up.Burst()) {
+		t.Fatal("directions shared a token budget")
+	}
+	update(5)
+	u, d := st.GetLimiters("u1")
+	if up != u || down != d || u.Limit() != 625000 || d.Limit() != 625000 || u.Burst() != 625000 || d.Burst() != 625000 {
+		t.Fatal("both directions must update in place")
+	}
+	update(0)
+	if u, d := st.GetLimiters("u1"); u != nil || d != nil || st.hasConfiguredLimits.Load() || st.HasLimits() {
+		t.Fatal("disabled speed limit retained a bucket")
+	}
+}

@@ -2,6 +2,8 @@ package monitor
 
 import (
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -117,12 +119,33 @@ func collectNetSpeed() (inSpeed, outSpeed float64) {
 	return inSpeed, outSpeed
 }
 
-// Collect gathers current system metrics
+const cacheTTL = 5 * time.Second
+
+var (
+	cacheMu      sync.Mutex
+	cachedStatus Status
+	cachedAt     time.Time
+	gcStats      debug.GCStats // reuse pause buffers under cacheMu
+)
+
+// Collect shares one host sample across instances, even on concurrent cache misses.
 func Collect() Status {
-	var s Status
+	cacheMu.Lock()
+	if time.Since(cachedAt) >= cacheTTL {
+		cachedStatus = sample()
+		cachedAt = time.Now()
+	}
+	s := cachedStatus
+	cacheMu.Unlock()
 
+	s.CPUPerCore = slices.Clone(s.CPUPerCore)
 	s.Uptime = uint64(time.Since(startTime).Seconds())
+	s.Goroutines = runtime.NumGoroutine()
+	return s
+}
 
+func sample() Status {
+	var s Status
 	if cpuPercent, err := cpu.Percent(0, false); err == nil && len(cpuPercent) > 0 {
 		s.CPU = cpuPercent[0]
 	} else if err != nil {
@@ -157,15 +180,10 @@ func Collect() Status {
 
 	s.NetInSpeed, s.NetOutSpeed = collectNetSpeed()
 
-	// GC metrics
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	s.Goroutines = runtime.NumGoroutine()
-	s.NumGC = ms.NumGC
-	if ms.NumGC > 0 {
-		// PauseNs is a ring buffer of the most recent GC pause times.
-		idx := (ms.NumGC - 1) % uint32(len(ms.PauseNs))
-		s.LastPauseMS = float64(ms.PauseNs[idx]) / 1e6
+	debug.ReadGCStats(&gcStats)
+	s.NumGC = uint32(gcStats.NumGC)
+	if len(gcStats.Pause) > 0 {
+		s.LastPauseMS = float64(gcStats.Pause[0]) / float64(time.Millisecond)
 	}
 
 	return s

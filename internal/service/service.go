@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/cedar2025/xboard-node/internal/buildinfo"
 	"github.com/cedar2025/xboard-node/internal/cert"
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
@@ -548,6 +550,11 @@ func (s *Service) Run(ctx context.Context) error {
 func (s *Service) initialSetup(ctx context.Context) error {
 	// Register speed limit lookup with kernel unconditionally (before push/poll branch).
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
+	if dl, ok := s.kernel.(interface {
+		SetDirectionalSpeedLimitFunc(func(string) (*rate.Limiter, *rate.Limiter))
+	}); ok {
+		dl.SetDirectionalSpeedLimitFunc(s.speedTracker.GetLimiters)
+	}
 	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
 	bootstrap, err := s.source.Initial(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)

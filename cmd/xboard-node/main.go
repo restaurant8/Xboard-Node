@@ -50,7 +50,7 @@ func main() {
 
 	// Kernel network tuning (BBR, buffers). Runs once at startup so nodes pick
 	// it up right after a self-update relaunch; never blocks startup.
-	systune.Apply(instances[0].Runtime.SysctlTuneEnabled())
+	systune.ApplyProfile(instances[0].Runtime.SysctlTuneEnabled(), instances[0].Runtime.SysctlProfile)
 
 	runWithReload(rootCfg, *configPath)
 }

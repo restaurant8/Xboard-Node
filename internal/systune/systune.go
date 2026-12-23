@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -29,6 +30,7 @@ const ConfPath = "/etc/sysctl.d/99-xboard-node.conf"
 var (
 	confPath      = ConfPath
 	procSysDir    = "/proc/sys"
+	memInfoPath   = "/proc/meminfo"
 	dockerEnvPath = "/.dockerenv"
 	containerEnv  = "/run/.containerenv" // podman
 	cgroupPath    = "/proc/1/cgroup"
@@ -42,7 +44,7 @@ type setting struct {
 	value string
 }
 
-// baseSettings are applied unconditionally. The 16MB socket buffer ceilings
+// baseSettings are the high-bandwidth profile. The 16MB socket buffer ceilings
 // matter for QUIC-based protocols (Hysteria2/TUIC) and for TCP on high
 // bandwidth-delay-product links; tcp_fastopen=3 enables TFO both ways.
 var baseSettings = []setting{
@@ -51,6 +53,41 @@ var baseSettings = []setting{
 	{"net.ipv4.tcp_rmem", "4096 87380 16777216"},
 	{"net.ipv4.tcp_wmem", "4096 65536 16777216"},
 	{"net.ipv4.tcp_fastopen", "3"},
+}
+
+var lowMemorySettings = []setting{
+	{"net.core.rmem_max", "4194304"},
+	{"net.core.wmem_max", "4194304"},
+	{"net.ipv4.tcp_rmem", "4096 65536 4194304"},
+	{"net.ipv4.tcp_wmem", "4096 65536 4194304"},
+	{"net.ipv4.tcp_fastopen", "3"},
+}
+
+var optionalSettings = []setting{
+	{"net.core.somaxconn", "8192"},
+	{"net.ipv4.tcp_max_syn_backlog", "8192"},
+	{"net.ipv4.tcp_fin_timeout", "15"},
+	{"net.ipv4.tcp_tw_reuse", "1"},
+}
+
+// detectLowMemoryHost uses the smaller buffers only for known hosts <= 1.5 GiB.
+func detectLowMemoryHost() bool {
+	data, err := os.ReadFile(memInfoPath)
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "MemTotal:" && fields[2] == "kB" {
+			kb, err := strconv.ParseUint(fields[1], 10, 64)
+			return err == nil && kb > 0 && kb <= 1572864
+		}
+	}
+	return false
+}
+
+func (s setting) path() string {
+	return filepath.Join(procSysDir, strings.ReplaceAll(s.key, ".", "/"))
 }
 
 // bbrSettings are added only when the kernel supports the bbr congestion
@@ -64,6 +101,11 @@ var bbrSettings = []setting{
 // default true). Every failure is a warning at most — tuning must never block
 // the node from starting.
 func Apply(enabled bool) {
+	ApplyProfile(enabled, "auto")
+}
+
+// ApplyProfile applies host-wide tuning, selecting buffers by memory in auto mode.
+func ApplyProfile(enabled bool, profile string) {
 	if !enabled {
 		nlog.Core().Info("systune: disabled by config (runtime.sysctl_tune=false)")
 		return
@@ -80,13 +122,23 @@ func Apply(enabled bool) {
 		return
 	}
 
-	settings := make([]setting, 0, len(bbrSettings)+len(baseSettings))
+	settings := make([]setting, 0, len(bbrSettings)+len(baseSettings)+len(optionalSettings))
 	if bbrAvailable() {
 		settings = append(settings, bbrSettings...)
 	} else {
 		nlog.Core().Warn("systune: kernel lacks bbr congestion control, skipping bbr/fq (buffers still applied)")
 	}
-	settings = append(settings, baseSettings...)
+	profile = strings.ToLower(strings.TrimSpace(profile))
+	if profile == "lowmem" || (profile != "highbw" && detectLowMemoryHost()) {
+		settings = append(settings, lowMemorySettings...)
+	} else {
+		settings = append(settings, baseSettings...)
+	}
+	for _, s := range optionalSettings {
+		if _, err := os.Stat(s.path()); err == nil {
+			settings = append(settings, s)
+		}
+	}
 
 	writeConf(settings)
 	applyRuntime(settings)
@@ -118,7 +170,7 @@ func writeConf(settings []setting) {
 func applyRuntime(settings []setting) {
 	applied := 0
 	for _, s := range settings {
-		path := filepath.Join(procSysDir, strings.ReplaceAll(s.key, ".", "/"))
+		path := s.path()
 		if cur, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(cur)) == s.value {
 			applied++
 			continue

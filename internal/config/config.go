@@ -71,7 +71,7 @@ type KernelOverride struct {
 	CustomConfig string `yaml:"custom_config,omitempty"`
 }
 
-// RuntimeConfig tunes Go runtime memory behaviour.
+// RuntimeConfig tunes Go memory management and kernel networking.
 // These knobs let operators trade CPU against memory on constrained machines
 // without recompiling.
 //
@@ -92,11 +92,14 @@ type RuntimeConfig struct {
 	GoGCPercent int `yaml:"gogc"`
 
 	// SysctlTune controls automatic kernel network tuning at startup (BBR + fq
-	// qdisc when available, 16MB TCP/UDP buffer ceilings, TCP Fast Open). Only
+	// qdisc when available, TCP/UDP buffer ceilings, TCP Fast Open). Only
 	// takes effect on Linux, running as root, outside containers; the profile is
 	// written to /etc/sysctl.d/99-xboard-node.conf. nil/absent means enabled;
 	// set to false to opt out.
 	SysctlTune *bool `yaml:"sysctl_tune"`
+
+	// SysctlProfile selects "auto" (default), "lowmem" (4 MiB) or "highbw" (16 MiB).
+	SysctlProfile string `yaml:"sysctl_profile,omitempty"`
 }
 
 // SysctlTuneEnabled reports whether startup kernel tuning is on (default true).
@@ -505,6 +508,12 @@ func (c *Config) inheritFrom(parent *Config) {
 	}
 	if c.Runtime.GoMemLimit == "" {
 		c.Runtime.GoMemLimit = parent.Runtime.GoMemLimit
+	}
+	if c.Runtime.SysctlTune == nil {
+		c.Runtime.SysctlTune = parent.Runtime.SysctlTune
+	}
+	if c.Runtime.SysctlProfile == "" {
+		c.Runtime.SysctlProfile = parent.Runtime.SysctlProfile
 	}
 	// Kernel (NOT config_dir — each instance needs unique dir)
 	if c.Kernel.Type == "" {

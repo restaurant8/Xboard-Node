@@ -38,8 +38,6 @@ func TestSingBoxCapabilities(t *testing.T) {
 	}
 }
 
-
-
 type testConn struct {
 	closed bool
 	reads  [][]byte
@@ -62,11 +60,11 @@ func (c *testConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *testConn) Close() error { c.closed = true; return nil }
-func (c *testConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) SetDeadline(time.Time) error { return nil }
-func (c *testConn) SetReadDeadline(time.Time) error { return nil }
+func (c *testConn) Close() error                     { c.closed = true; return nil }
+func (c *testConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testConn) SetDeadline(time.Time) error      { return nil }
+func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
@@ -403,5 +401,116 @@ func TestConnTrackerNormalizesIPv4MappedIPv6SourceIP(t *testing.T) {
 	tracker.UpdateGlobalDevices(map[int][]string{1: {"::ffff:198.51.100.8"}})
 	if tracker.checkDeviceGate(tracker.users[1], 1, "198.51.100.8", 1) {
 		t.Fatal("global mapped IPv6 should match canonical IPv4")
+	}
+}
+
+func TestConnTrackerDirectionalSpeedLimitDoesNotBlockUploadOnDownloadSaturation(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"u": 1})
+	up, down := rate.NewLimiter(0.01, 1), rate.NewLimiter(0.01, 1)
+	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return down })
+	tracker.SetDirectionalSpeedLimitFunc(func(string) (*rate.Limiter, *rate.Limiter) { return up, down })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	base := &testConn{reads: [][]byte{[]byte("u")}}
+	conn := tracker.RoutedConnection(ctx, base, testInboundContext("u", "192.0.2.1"), nil, nil)
+	defer conn.Close()
+	if n, err := conn.Write([]byte("d")); n != 1 || err != nil {
+		t.Fatalf("first write = %d, %v", n, err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("d"))
+		done <- err
+	}()
+	// A negative balance proves the second writer is waiting on a reservation.
+	for down.Tokens() >= 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("expected a blocked download, got %v", err)
+		case <-ctx.Done():
+			t.Fatal("writer did not reserve download capacity")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if n, err := conn.Read(make([]byte, 1)); n != 1 || err != nil || up.Tokens() >= 1 {
+		t.Fatalf("upload did not use its own bucket: n=%d err=%v", n, err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) || len(base.writes) != 1 || down.Tokens() < 0 {
+		t.Fatalf("download cancellation did not refund reservation: %v", err)
+	}
+}
+
+type readablePacketConn struct{ testPacketConn }
+
+func (c *readablePacketConn) ReadPacket(b *singbuf.Buffer) (singM.Socksaddr, error) {
+	return singM.Socksaddr{}, b.WriteByte(1)
+}
+
+func TestDirectionalPacketAndUnwrapLimits(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"u": 1})
+	up, down := rate.NewLimiter(0, 100), rate.NewLimiter(0, 100)
+	tracker.SetDirectionalSpeedLimitFunc(func(string) (*rate.Limiter, *rate.Limiter) { return up, down })
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	meta := testInboundContext("u", "192.0.2.1")
+	tcp := tracker.RoutedConnection(ctx, &testConn{}, meta, nil, nil).(*trackedConn)
+	defer tcp.Close()
+	udp := tracker.RoutedPacketConnection(ctx, &readablePacketConn{}, meta, nil, nil).(*trackedPacketConn)
+	defer udp.Close()
+	b := singbuf.New()
+	defer b.Release()
+	if _, err := udp.ReadPacket(b); err != nil || up.Tokens() != 99 || down.Tokens() != 100 {
+		t.Fatalf("UDP read charged wrong bucket: %v", err)
+	}
+	if err := udp.WritePacket(b, meta.Source); err != nil || down.Tokens() != 99 {
+		t.Fatalf("UDP write charged wrong bucket: %v", err)
+	}
+	_, read := tcp.UnwrapReader()
+	_, write := tcp.UnwrapWriter()
+	_, packetRead := udp.UnwrapPacketReader()
+	_, packetWrite := udp.UnwrapPacketWriter()
+	read[0](2)
+	write[0](4)
+	packetRead[0](8)
+	packetWrite[0](16)
+	if up.Tokens() != 89 || down.Tokens() != 79 {
+		t.Fatalf("unwrapped balances up=%g down=%g", up.Tokens(), down.Tokens())
+	}
+}
+
+func TestDeviceGateFastPathsDoNotAllocate(t *testing.T) {
+	tracker := NewConnTracker(0)
+	us := &userStats{ips: map[string]int{"1.1.1.1": 1}}
+	check := func(ip string, limit int) {
+		t.Helper()
+		allocs := testing.AllocsPerRun(100, func() {
+			if tracker.checkDeviceGate(us, 1, ip, limit) {
+				t.Fatalf("unexpected rejection for %s", ip)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("device gate for %s: %g allocations", ip, allocs)
+		}
+	}
+	check("1.1.1.1", 1)
+	check("2.2.2.2", 2)
+	tracker.UpdateGlobalDevices(map[int][]string{1: {"1.1.1.1", "2.2.2.2"}})
+	check("2.2.2.2", 1)
+	check("3.3.3.3", 3)
+	tracker.globalLastUpdate = time.Now().Add(-2 * time.Minute)
+	if !tracker.checkDeviceGate(us, 1, "2.2.2.2", 1) {
+		t.Fatal("stale global state allowed a new device")
+	}
+}
+
+func TestConnTrackerForceCloseRemovesReference(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"u": 1})
+	conn := tracker.RoutedConnection(t.Context(), &testConn{}, testInboundContext("u", "192.0.2.1"), nil, nil).(*trackedConn)
+	if !tracker.CloseByID(conn.connID) || tracker.CloseByID(conn.connID) || tracker.ActiveCount() != 0 {
+		t.Fatal("force-close should release the connection ID and user count")
 	}
 }
