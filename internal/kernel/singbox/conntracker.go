@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -292,6 +293,15 @@ func (t *ConnTracker) ClearGlobalDevices() {
 }
 
 // ─── adapter.ConnectionTracker ──────────────────────────────────────────────
+
+var _ adapter.ConnectionTracker = (*ConnTracker)(nil)
+
+// RoutedFlow is used for raw TUN forwarding during pre-match. The node
+// exposes authenticated proxy inbounds only. Their TCP and UDP traffic is
+// accounted for by RoutedConnection and RoutedPacketConnection below.
+func (*ConnTracker) RoutedFlow(context.Context, adapter.InboundContext, adapter.Rule, adapter.Outbound) tun.FlowTracker {
+	return nil
+}
 
 // RoutedConnection wraps a TCP conn to count bytes per-user, track IPs,
 // and optionally rate-limit. Gate-keeps device limits at connection time.

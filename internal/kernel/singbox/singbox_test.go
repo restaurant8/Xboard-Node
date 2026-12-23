@@ -2,16 +2,27 @@ package singbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/include"
+	singLog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-vmess/vless"
 	singbuf "github.com/sagernet/sing/common/buf"
+	singJSON "github.com/sagernet/sing/common/json"
 	singM "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/time/rate"
 )
@@ -538,5 +549,309 @@ func TestConnTrackerForceCloseRemovesReference(t *testing.T) {
 	conn := tracker.RoutedConnection(t.Context(), &testConn{}, testInboundContext("u", "192.0.2.1"), nil, nil).(*trackedConn)
 	if !tracker.CloseByID(conn.connID) || tracker.CloseByID(conn.connID) || tracker.ActiveCount() != 0 {
 		t.Fatal("force-close should release the connection ID and user count")
+	}
+}
+
+func TestBuildConfig_UnmarshalAllProtocols_V114(t *testing.T) {
+	const key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+	// The decoder handles PEM fields as strings. No TLS listener is started here.
+	cert := kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}
+	for _, tc := range []struct {
+		name string
+		node model.NodeSpec
+	}{
+		{"shadowsocks", model.NodeSpec{Protocol: "shadowsocks", Cipher: "aes-128-gcm"}},
+		{"shadowsocks-2022", model.NodeSpec{Protocol: "shadowsocks", Cipher: "2022-blake3-aes-128-gcm", ServerKey: "AQEBAQEBAQEBAQEBAQEBAQ=="}},
+		{"vmess-ws-tls", model.NodeSpec{Protocol: "vmess", Network: "ws", NetworkSettings: M{"path": "/ws"}, TLS: 1, ServerName: "example.test"}},
+		{"vless-vision-reality", model.NodeSpec{Protocol: "vless", Flow: "xtls-rprx-vision", TLS: 2, TLSSettings: M{
+			"server_name": "example.test", "dest": "example.test:443", "short_id": "0123abcd", "private_key": key[:43],
+		}}},
+		{"trojan", model.NodeSpec{Protocol: "trojan", TLS: 1}},
+		{"hysteria2", model.NodeSpec{Protocol: "hysteria", Version: 2, Obfs: "salamander", ObfsPassword: "test"}},
+		{"hysteria2-name", model.NodeSpec{Protocol: "hysteria2"}},
+		{"tuic", model.NodeSpec{Protocol: "tuic", CongestionControl: "bbr"}},
+		{"anytls", model.NodeSpec{Protocol: "anytls"}},
+		{"mieru", model.NodeSpec{Protocol: "mieru", Transport: "TCP"}},
+		{"naive", model.NodeSpec{Protocol: "naive"}},
+		{"socks", model.NodeSpec{Protocol: "socks"}},
+		{"http", model.NodeSpec{Protocol: "http"}},
+		{"wireguard-socks", model.NodeSpec{Protocol: "vless", CustomOutbounds: []model.OutboundConfig{
+			{Tag: "wg", Protocol: "wireguard", Settings: M{
+				"secret_key": key, "local_address": "192.0.2.1/32",
+				"peers": []M{{"public_key": key, "endpoint": "[2001:db8::1]:51820"}},
+			}},
+			{Tag: "via-wg", Protocol: "socks", ProxyTag: "wg", Settings: M{"server": "192.0.2.10", "server_port": 1080}},
+		}, CustomRoutes: []M{{"domain": []string{"example.test"}, "outbound": "wg"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.node.ServerPort = 8443
+			data, err := json.Marshal(buildConfig(config.KernelConfig{LogLevel: "warn"}, &tc.node, testUsers, cert))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := include.Context(context.Background())
+			opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := tc.node.Protocol
+			if want == "hysteria" && tc.node.Version == 2 {
+				want = "hysteria2"
+			}
+			if len(opts.Inbounds) != 1 || opts.Inbounds[0].Type != want || opts.Inbounds[0].Options == nil {
+				t.Fatalf("expected one typed %s inbound, got %v", want, opts.Inbounds)
+			}
+			if tc.name == "wireguard-socks" {
+				if len(opts.Endpoints) != 1 || opts.Endpoints[0].Tag != "wg" || opts.Endpoints[0].Type != "wireguard" {
+					t.Fatalf("unexpected endpoints: %v", opts.Endpoints)
+				}
+				for _, out := range opts.Outbounds {
+					if out.Tag == "via-wg" && out.Options.(*option.SOCKSOutboundOptions).Detour == "wg" {
+						return
+					}
+				}
+				t.Fatal("SOCKS detour was lost in the real decoder")
+			}
+		})
+	}
+}
+
+func TestSingBoxInstance_LiveHotSwapAndProxyProtocol(t *testing.T) {
+	// Only the loopback echo target is exempt from the normal private-IP block.
+	echo, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := reservation.Addr().String()
+	node := &model.NodeSpec{
+		Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: reservation.Addr().(*net.TCPAddr).Port,
+		CustomRoutes: []M{{"ip_cidr": []string{"127.0.0.1/32"}, "port": echo.Addr().(*net.TCPAddr).Port, "outbound": "direct"}},
+	}
+	reservation.Close()
+	s := New(config.KernelConfig{Type: "singbox", LogLevel: "error", ConfigDir: t.TempDir()})
+	u1, u2 := testUsers[0], testUsers[1]
+	if err := s.Start(node, []model.UserSpec{u1}, kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopped := make(chan struct{})
+		go func() { s.Stop(); close(stopped) }()
+		select {
+		case <-stopped:
+			if s.IsRunning() {
+				t.Error("still running after Stop")
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("Stop did not release the listener in time")
+		}
+	}()
+	original, ok := s.box.Inbound().Get("vless-in")
+	if !ok || !s.IsRunning() {
+		t.Fatal("missing live inbound")
+	}
+	checkListener := func() {
+		t.Helper()
+		current, ok := s.box.Inbound().Get("vless-in")
+		if !ok || current != original || !s.IsRunning() {
+			t.Fatal("user or rule update replaced the listener")
+		}
+	}
+	dial := func(header string) net.Conn {
+		t.Helper()
+		raw, err := net.DialTimeout("tcp4", listen, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw.SetDeadline(time.Now().Add(3 * time.Second))
+		if header != "" {
+			if _, err := io.WriteString(raw, header); err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+		}
+		return raw
+	}
+	open := func(user model.UserSpec, header string) net.Conn {
+		t.Helper()
+		client, err := vless.NewClient(user.UUID, "", singLog.NewNOPFactory().Logger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := dial(header)
+		stream, err := client.DialConn(raw, singM.SocksaddrFromNet(echo.Addr()))
+		if err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+		return stream
+	}
+	exchange := func(stream net.Conn) error {
+		stream.SetDeadline(time.Now().Add(3 * time.Second))
+		const request = "hello"
+		if _, err := io.WriteString(stream, request); err != nil {
+			return err
+		}
+		var response [len(request)]byte
+		if _, err := io.ReadFull(stream, response[:]); err != nil {
+			return err
+		}
+		if string(response[:]) != request {
+			return fmt.Errorf("unexpected echo %q", response)
+		}
+		return nil
+	}
+
+	first := open(u1, "")
+	defer first.Close()
+	if err := exchange(first); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.AddUsers([]model.UserSpec{u2}); err != nil || n != 1 {
+		t.Fatalf("AddUsers = %d, %v", n, err)
+	}
+	checkListener()
+	if err := exchange(first); err != nil {
+		t.Fatalf("original stream after add: %v", err)
+	}
+	first.Close()
+
+	// Leave a partial header outstanding. A synchronous Accept loop would
+	// delay all following connections until its five-second header timeout.
+	slow := dial("PRO")
+	defer slow.Close()
+	viaRelay := open(u2, "PROXY TCP4 203.0.113.88 127.0.0.1 2222 443\r\n")
+	defer viaRelay.Close()
+	if err := exchange(viaRelay); err != nil {
+		t.Fatalf("proxied connection: %v", err)
+	}
+	if n, err := s.RemoveUsers([]model.UserSpec{u1}); err != nil || n != 1 {
+		t.Fatalf("RemoveUsers = %d, %v", n, err)
+	}
+	checkListener()
+	if err := exchange(viaRelay); err != nil {
+		t.Fatalf("retained stream after removal: %v", err)
+	}
+	removed := open(u1, "")
+	defer removed.Close()
+	if err := exchange(removed); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("removed user was not promptly rejected: %v", err)
+	}
+	// A failed reload must leave the old routing table in place. Follow it
+	// with a valid rule change, verifying neither path replaces the inbound.
+	updated := *node
+	updated.CustomRoutes = []M{{"domain": []string{"example.test"}, "outbound": "missing"}}
+	if err := s.Reload(&updated, []model.UserSpec{u2}, kernel.TLSCert{}); err == nil {
+		t.Fatal("accepted a route to an unknown outbound")
+	}
+	checkListener()
+	afterFailure := open(u2, "")
+	defer afterFailure.Close()
+	if err := exchange(afterFailure); err != nil {
+		t.Fatalf("old routing after failed reload: %v", err)
+	}
+	afterFailure.Close()
+	updated.CustomRoutes = append([]M{{"domain": []string{"example.test"}, "outbound": "block"}}, node.CustomRoutes...)
+	before := len(s.box.Router().Rules())
+	if err := s.Reload(&updated, []model.UserSpec{u2}, kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.box.Router().Rules()) != before+1 {
+		t.Fatal("new rule was not installed")
+	}
+	checkListener()
+	direct := open(u2, "")
+	defer direct.Close()
+	if err := exchange(direct); err != nil {
+		t.Fatalf("direct connection: %v", err)
+	}
+	if err := exchange(viaRelay); err != nil {
+		t.Fatalf("retained stream after route reload: %v", err)
+	}
+	traffic, ips, _, _, err := s.GetUserTraffic(t.Context())
+	if err != nil || !ips[u2.ID]["203.0.113.88"] || !ips[u2.ID]["127.0.0.1"] || traffic[u2.ID][0] == 0 || traffic[u2.ID][1] == 0 {
+		t.Fatalf("unexpected source addresses or byte counts: ips=%v traffic=%v err=%v", ips, traffic, err)
+	}
+}
+
+func TestSingBoxInstance_InvalidUserUpdatePreservesInbound(t *testing.T) {
+	node := &model.NodeSpec{Protocol: "trojan", ListenIP: "127.0.0.1"}
+	s := New(config.KernelConfig{Type: "singbox", LogLevel: "error", ConfigDir: t.TempDir()})
+	if err := s.Start(node, testUsers[:1], kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	original, ok := s.box.Inbound().Get("trojan-in")
+	if !ok {
+		t.Fatal("missing initial inbound")
+	}
+	duplicate := testUsers[0]
+	duplicate.ID = testUsers[1].ID
+	if n, err := s.AddUsers([]model.UserSpec{duplicate}); err == nil || n != 0 {
+		t.Fatalf("duplicate password: added=%d err=%v", n, err)
+	}
+	if current, ok := s.box.Inbound().Get("trojan-in"); !ok || current != original || len(s.users) != 1 {
+		t.Fatal("invalid table replaced the original credentials or listener")
+	}
+	if n, err := s.AddUsers(testUsers[1:]); err != nil || n != 1 {
+		t.Fatalf("valid update after rejected table: added=%d err=%v", n, err)
+	}
+}
+
+func TestSingBoxInstance_UserUpdatesKeepListeners(t *testing.T) {
+	for _, node := range []model.NodeSpec{
+		{Protocol: "shadowsocks", Cipher: "aes-128-gcm"},
+		{Protocol: "shadowsocks", Cipher: "2022-blake3-aes-128-gcm", ServerKey: "AQEBAQEBAQEBAQEBAQEBAQ=="},
+		{Protocol: "vmess"},
+		{Protocol: "socks"},
+		{Protocol: "http"},
+		{Protocol: "mieru", Transport: "TCP"},
+	} {
+		t.Run(node.Protocol+node.Cipher, func(t *testing.T) {
+			node.ListenIP = "127.0.0.1"
+			// Mieru requires a nonzero port. Other listeners can bind port 0 directly.
+			if node.Protocol == "mieru" {
+				reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				node.ServerPort = reservation.Addr().(*net.TCPAddr).Port
+				reservation.Close()
+			}
+			s := New(config.KernelConfig{Type: "singbox", LogLevel: "error", ConfigDir: t.TempDir()})
+			if err := s.Start(&node, testUsers[:1], kernel.TLSCert{}); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+			tag := node.Protocol + "-in"
+			original, ok := s.box.Inbound().Get(tag)
+			if !ok {
+				t.Fatal("missing initial inbound")
+			}
+			for _, users := range [][]model.UserSpec{testUsers, testUsers[1:], nil, testUsers[:1]} {
+				if _, _, err := s.UpdateUsers(users); err != nil {
+					t.Fatal(err)
+				}
+				if current, ok := s.box.Inbound().Get(tag); !ok || current != original {
+					t.Fatalf("listener replaced with %d users", len(users))
+				}
+			}
+		})
 	}
 }

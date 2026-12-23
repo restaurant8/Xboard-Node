@@ -3,6 +3,7 @@ package singbox
 import (
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -19,12 +20,16 @@ import (
 type M = map[string]interface{}
 
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	var outbounds []M
+	var outbounds, endpoints []M
 	tags := make(map[string]bool)
 
 	// Panel-defined custom outbounds (structured, converted to sing-box native)
 	for _, co := range nc.CustomOutbounds {
-		outbounds = append(outbounds, outboundConfigToSingbox(co))
+		if strings.EqualFold(co.Protocol, "wireguard") {
+			endpoints = append(endpoints, wireguardEndpointToSingbox(co))
+		} else {
+			outbounds = append(outbounds, outboundConfigToSingbox(co))
+		}
 		tags[strings.ToLower(co.Tag)] = true
 	}
 
@@ -51,6 +56,10 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 			"timestamp": true,
 		},
 		"outbounds": outbounds,
+	}
+
+	if len(endpoints) != 0 {
+		cfg["endpoints"] = endpoints
 	}
 
 	inbound := buildInbound(nc, users, tc)
@@ -149,59 +158,84 @@ func normalizeOutbounds(raw any) ([]M, bool) {
 // into a sing-box outbound object. sing-box uses a flat layout where all
 // protocol-specific fields sit at the top level alongside "type" and "tag".
 func outboundConfigToSingbox(oc model.OutboundConfig) M {
-	m := M{
-		"type": oc.Protocol,
-		"tag":  oc.Tag,
+	m := make(M, len(oc.Settings)+3)
+	maps.Copy(m, oc.Settings)
+	m["type"], m["tag"] = oc.Protocol, oc.Tag
+	if _, explicit := m["detour"]; !explicit && oc.ProxyTag != "" {
+		m["detour"] = oc.ProxyTag
+	}
+	return m
+}
+
+// WireGuard endpoints share the tag namespace used by route and detour.
+// Prefer native fields and leave the panel's reusable settings untouched.
+func wireguardEndpointToSingbox(oc model.OutboundConfig) M {
+	m := outboundConfigToSingbox(oc)
+	m["type"] = "wireguard"
+	if key, ok := m["secret_key"]; ok {
+		if _, native := m["private_key"]; !native {
+			m["private_key"] = key
+		}
+		delete(m, "secret_key")
+	}
+	if local, ok := m["local_address"]; ok {
+		if _, native := m["address"]; !native {
+			switch v := local.(type) {
+			case string:
+				m["address"] = []string{v}
+			case []any:
+				addresses := make([]string, 0, len(v))
+				for _, item := range v {
+					address, ok := item.(string)
+					if !ok {
+						// Preserve malformed input for the strict options decoder.
+						m["address"] = v
+						break
+					}
+					addresses = append(addresses, address)
+				}
+				if len(addresses) == len(v) {
+					m["address"] = addresses
+				}
+			default:
+				m["address"] = local
+			}
+		}
+		delete(m, "local_address")
 	}
 
-	// Transform common protocol keys to sing-box native format
-	// WireGuard: secret_key -> private_key; peers: endpoint -> address+port
-	if oc.Protocol == "wireguard" {
-		if sk, ok := oc.Settings["secret_key"]; ok {
-			m["private_key"] = sk
-		}
-		if peers, ok := oc.Settings["peers"].([]any); ok {
-			var wgPeers []M
-			for _, p := range peers {
-				if peerMap, ok := p.(map[string]any); ok {
-					newPeer := M{}
-					for k, v := range peerMap {
-						if k == "endpoint" {
-							if ep, ok := v.(string); ok {
-								host, portStr, err := net.SplitHostPort(ep)
-								if err == nil {
-									newPeer["address"] = host
-									port, _ := strconv.Atoi(portStr)
-									newPeer["port"] = port
-								} else {
-									newPeer["address"] = ep
-								}
-							}
-						} else {
-							newPeer[k] = v
-						}
-					}
-					wgPeers = append(wgPeers, newPeer)
+	peers, ok := normalizeOutbounds(m["peers"])
+	if !ok {
+		return m
+	}
+	converted := make([]M, 0, len(peers))
+	for _, peer := range peers {
+		entry := make(M, len(peer)+2)
+		maps.Copy(entry, peer)
+		if endpoint, ok := entry["endpoint"].(string); ok {
+			host, port, err := net.SplitHostPort(endpoint)
+			if err != nil {
+				host = endpoint
+			} else if _, native := entry["port"]; !native {
+				number, err := strconv.ParseUint(port, 10, 16)
+				if err != nil {
+					// Reject an invalid port during option decoding.
+					entry["port"] = port
+				} else {
+					entry["port"] = int(number)
 				}
 			}
-			m["peers"] = wgPeers
-		}
-
-		// Copy any other top-level settings not handled above
-		for k, v := range oc.Settings {
-			if k != "secret_key" && k != "peers" {
-				m[k] = v
+			if _, native := entry["address"]; !native {
+				entry["address"] = host
 			}
+			delete(entry, "endpoint")
 		}
-	} else {
-		for k, v := range oc.Settings {
-			m[k] = v
+		if _, explicit := entry["allowed_ips"]; !explicit {
+			entry["allowed_ips"] = []string{"0.0.0.0/0", "::/0"}
 		}
+		converted = append(converted, entry)
 	}
-
-	if oc.ProxyTag != "" {
-		m["proxy_tag"] = oc.ProxyTag
-	}
+	m["peers"] = converted
 	return m
 }
 
@@ -498,9 +532,13 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 }
 
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	listen := nc.ListenIP
+	if listen == "" {
+		listen = "::"
+	}
 	base := M{
 		"tag":         nc.Protocol + "-in",
-		"listen":      "::",
+		"listen":      listen,
 		"listen_port": nc.ServerPort,
 	}
 
@@ -513,7 +551,7 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return buildVLESS(base, nc, users, tc)
 	case "trojan":
 		return buildTrojan(base, nc, users, tc)
-	case "hysteria":
+	case "hysteria", "hysteria2":
 		return buildHysteria(base, nc, users, tc)
 	case "tuic":
 		return buildTUIC(base, nc, users, tc)
@@ -705,7 +743,7 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 }
 
 func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	if nc.Version == 2 {
+	if nc.Version == 2 || nc.Protocol == "hysteria2" {
 		base["type"] = "hysteria2"
 
 		userList := make([]M, 0, len(users))

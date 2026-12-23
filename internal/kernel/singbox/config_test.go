@@ -2,6 +2,8 @@ package singbox
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -967,4 +969,67 @@ func TestExtractECHInbound(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildConfig_WireGuardEndpointAndDetour(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "custom.json")
+	if err := os.WriteFile(custom, []byte(`{"endpoints":[{"type":"wireguard","tag":"local"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	peer := M{"endpoint": "[2001:db8::1]:51820", "public_key": "peer"}
+	native := M{"endpoint": "example.test:88", "address": "native.test", "port": 53, "allowed_ips": []string{"192.0.2.0/24"}}
+	nc := &model.NodeSpec{
+		Protocol: "vless", ServerPort: 8443,
+		CustomOutbounds: []model.OutboundConfig{
+			{Tag: "wg", Protocol: "WireGuard", ProxyTag: "uplink", Settings: M{
+				"secret_key": "private", "local_address": []any{"192.0.2.2/32", "2001:db8::2/128"}, "peers": []any{peer, native},
+			}},
+			{Tag: "uplink", Protocol: "socks", ProxyTag: "ignored", Settings: M{"detour": "direct"}},
+			{Tag: "via-wg", Protocol: "socks", ProxyTag: "wg"},
+		},
+		CustomRoutes: []M{{"domain": []string{"example.test"}, "outbound": "wg"}},
+	}
+	cfg := buildConfig(config.KernelConfig{CustomConfig: custom}, nc, testUsers, kernel.TLSCert{})
+	endpoints := cfg["endpoints"].([]M)
+	if len(endpoints) != 2 || endpoints[1]["tag"] != "local" {
+		t.Fatalf("merged endpoints = %#v", endpoints)
+	}
+	want := M{"type": "wireguard", "tag": "wg", "private_key": "private", "address": []string{"192.0.2.2/32", "2001:db8::2/128"}, "detour": "uplink",
+		"peers": []M{
+			{"address": "2001:db8::1", "port": 51820, "public_key": "peer", "allowed_ips": []string{"0.0.0.0/0", "::/0"}},
+			{"address": "native.test", "port": 53, "allowed_ips": []string{"192.0.2.0/24"}},
+		},
+	}
+	if !reflect.DeepEqual(endpoints[0], want) {
+		t.Fatalf("endpoint = %#v, want %#v", endpoints[0], want)
+	}
+	if _, ok := peer["allowed_ips"]; ok || peer["endpoint"] == nil || native["endpoint"] == nil {
+		t.Fatal("panel settings were mutated")
+	}
+	detours := map[string]any{}
+	for _, out := range cfg["outbounds"].([]M) {
+		if _, ok := out["proxy_tag"]; ok || out["type"] == "wireguard" {
+			t.Fatalf("invalid outbound: %#v", out)
+		}
+		if value, ok := out["detour"]; ok {
+			detours[out["tag"].(string)] = value
+		}
+	}
+	if !reflect.DeepEqual(detours, M{"uplink": "direct", "via-wg": "wg"}) {
+		t.Fatalf("detours = %#v", detours)
+	}
+	if got := cfg["route"].(M)["rules"].([]M)[0]["outbound"]; got != "wg" {
+		t.Fatalf("route target = %v", got)
+	}
+}
+
+func TestWireGuardEndpointKeepsNativeSettings(t *testing.T) {
+	ep := wireguardEndpointToSingbox(model.OutboundConfig{Protocol: "wireguard", Tag: "wg", ProxyTag: "unused", Settings: M{
+		"private_key": "native", "secret_key": "old", "address": []string{"192.0.2.1/32"}, "local_address": "192.0.2.2/32", "detour": "direct",
+		"peers": []M{{"endpoint": "vpn.example:51820", "allowed_ips": []string{}}},
+	}})
+	assertMapValue(t, ep, "private_key", "native")
+	assertMapValue(t, ep, "address", []string{"192.0.2.1/32"})
+	assertMapValue(t, ep, "detour", "direct")
+	assertMapValue(t, ep, "peers", []M{{"address": "vpn.example", "port": 51820, "allowed_ips": []string{}}})
 }
