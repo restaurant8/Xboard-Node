@@ -138,29 +138,31 @@ main() {
     check_host
     fetch_package
     # Keep prompts and the token on the terminal even when the script is piped into Bash.
-    if [[ ! -t 0 ]]; then exec </dev/tty || die '请在交互式终端执行。'; fi
-    if [[ -z $panel ]]; then read -r -p '面板通讯地址（https://域名，可带端口） ' panel; fi
-    panel=${panel%/}
-    [[ $panel =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]] || die '请使用完整 HTTPS 地址，不带路径或凭据。'
-    if [[ -z $id ]]; then read -r -p '节点 ID ' id; fi
-    [[ $id =~ ^[1-9][0-9]*$ ]] || die 'ID 应为正整数。'
-    printf '将全新安装 Rust %s，绑定 %s #%s 到 %s。\n' "$version" "$mode" "$id" "$panel"
-    if [[ -d $old ]]; then
-        echo '发现已卸载 Go 的残留。PURGE 将在 Rust 就绪后永久删除 /etc/xboard-node 下所有绑定、凭据、备份和证书。'
-        echo '若有待上报流量，将单独归档至 /root 供核账。请先保存所需证书。'
-        read -r -p '输入 PURGE 清理旧目录，KEEP 保留，其余输入取消 ' reply
-        case "$reply" in
-            PURGE) purge_identity=$(stat -c '%d:%i' "$old") ;;
-            KEEP) ;;
-            *) die '已取消，旧文件保持原样。' ;;
-        esac
-    fi
-    ./install-linux.sh
-    echo '请输入对应的节点或机器令牌后按回车（不回显）。'
-    # xbctl owns the migration lock throughout validation and activation.
-    flock -u 9
-    "$cli" bind "add-$mode" --panel-url "$panel" "--$mode-id" "$id" --token-stdin ||
-        die '绑定未完成，保留原 Go 目录。请核对地址、授权、协议和证书。'
+    # Limit the redirection to this block so Bash resumes reading the original script.
+    {
+        if [[ -z $panel ]]; then read -r -p '面板通讯地址（https://域名，可带端口） ' panel; fi
+        panel=${panel%/}
+        [[ $panel =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]] || die '请使用完整 HTTPS 地址，不带路径或凭据。'
+        if [[ -z $id ]]; then read -r -p '节点 ID ' id; fi
+        [[ $id =~ ^[1-9][0-9]*$ ]] || die 'ID 应为正整数。'
+        printf '将全新安装 Rust %s，绑定 %s #%s 到 %s。\n' "$version" "$mode" "$id" "$panel"
+        if [[ -d $old ]]; then
+            echo '发现已卸载 Go 的残留。PURGE 将在 Rust 就绪后永久删除 /etc/xboard-node 下所有绑定、凭据、备份和证书。'
+            echo '若有待上报流量，将单独归档至 /root 供核账。请先保存所需证书。'
+            read -r -p '输入 PURGE 清理旧目录，KEEP 保留，其余输入取消 ' reply
+            case "$reply" in
+                PURGE) purge_identity=$(stat -c '%d:%i' "$old") ;;
+                KEEP) ;;
+                *) die '已取消，旧文件保持原样。' ;;
+            esac
+        fi
+        ./install-linux.sh
+        echo '请输入对应的节点或机器令牌后按回车（不回显）。'
+        # xbctl owns the migration lock throughout validation and activation.
+        flock -u 9
+        "$cli" bind "add-$mode" --panel-url "$panel" "--$mode-id" "$id" --token-stdin ||
+            die '绑定未完成，保留原 Go 目录。请核对地址、授权、协议和证书。'
+    } </dev/tty
     flock -n 9 || die '其他管理操作正在进行，保留原 Go 目录。'
     for i in {1..90}; do
         if systemctl is-active --quiet "$unit" && curl -q --noproxy '*' --max-time 2 -fsS http://127.0.0.1:65530/readyz >/dev/null 2>&1; then
