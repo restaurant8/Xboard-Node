@@ -25,6 +25,7 @@ DEFAULT_KERNEL="singbox"
 DEFAULT_MODE="node"
 DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
+DEFAULT_RUST_VERSION="0.1.0-beta.5"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
 DEFAULT_DOWNLOAD_BASE="https://github.com/restaurant8/Xboard-Node/releases"
@@ -185,9 +186,18 @@ usage() {
   ACTIONS:
     install      Install or reconcile the configured deployment (default)
     upgrade      Upgrade binary and restart service
+    upgrade --rust  Explicitly migrate the existing Go service to Rust
     uninstall    Remove installed service and binary (config kept unless --purge)
     status       Show current installation status
     help         Show this help
+
+  RUST MIGRATION (Linux, Python 3, separate from the Go options below):
+    upgrade --rust [--version VERSION] [--rust-package /absolute/path/to/archive.tar.gz]
+                   [--dry-run | --rollback]
+    Uses a pinned release, preferring a trusted dist/ beside this script. Supply the matching
+    .sha256 file for offline use or set XBOARD_RELEASE_MANIFEST. A configured
+    release public key also requires the corresponding manifest signature.
+    --dry-run keeps Go running and installs the inactive Rust binaries and unit.
 
   MODES (auto-detected from --node-id or --machine-id if omitted):
     --mode node      Panel single-node mode (default)
@@ -220,6 +230,7 @@ usage() {
     sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
     sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
     sudo bash install.sh upgrade
+    sudo bash install.sh upgrade --rust --dry-run
     sudo bash install.sh uninstall --purge --yes
 
 HELP
@@ -229,6 +240,10 @@ parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
         case "$1" in
+            --rust|--rust=*|--rust-package|--rust-package=*|--dry-run|--rollback)
+                log_error "Rust migration requires 'upgrade --rust' first, without Go options"
+                exit 2
+                ;;
             install|upgrade|uninstall|status|help)
                 ACTION="$1"
                 shift
@@ -875,7 +890,197 @@ perform_status() {
     fi
 }
 
+rust_fail() {
+    printf 'Rust migration failed: %s\n' "$1" >&2
+    exit 1
+}
+
+rust_download() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 30 --speed-time 60 --speed-limit 1 --max-time 1800 --max-filesize 134217728 \
+        "$DEFAULT_DOWNLOAD_BASE/download/rust-v$1/$2" -o "$TMP_DIR/$2" ||
+        rust_fail "Cannot download $2 from rust-v$1. Supply a verified offline package with --rust-package."
+}
+
+unpack_rust_release() {
+    # No extractall, shell parsing of tar listings, or archive-controlled
+    # ownership, permissions or paths. Ignore the invoking user's Python path.
+    python3 -I -S - "$TMP_DIR" "$1" "$ARCH" <<'PY'
+import hashlib
+import re
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+
+temp, name, arch = sys.argv[1:]
+base = Path(temp) / name
+files = {"bin/xbctl", "bin/xboard-node", "install-linux.sh", "migrate-linux.sh",
+         "config.yml.example", "compose.yml", "xboard-node-rust.service", "linux.md"}
+operations = {"release-tool.sh", "upgrade-linux.sh", "xboard-node-rust-update.socket",
+              "xboard-node-rust-update@.service", "xboard-node-rust-tune.service", "20-operations.conf"}
+allowed = {name + "/" + f for f in files | {"SHA256SUMS"}}
+seen = set()
+(base / "bin").mkdir(parents=True)
+with tarfile.open(str(base) + ".tar.gz", "r|gz") as archive:
+    for item in archive:
+        if item.name in seen:
+            sys.exit("Duplicate Rust archive member")
+        seen.add(item.name)
+        if item.isdir() and item.name in (name, name + "/bin") and item.size == 0:
+            continue
+        if item.name in {name + "/" + f for f in operations}:
+            allowed.update(name + "/" + f for f in operations)
+            files.update(operations)
+        if item.name not in allowed or not item.isfile() or item.issparse():
+            sys.exit("Unexpected path, link or file type in Rust archive")
+        path = Path(temp) / item.name
+        if not 0 < item.size <= (128 << 20 if path.parent == base / "bin" else 4 << 20):
+            sys.exit("Invalid Rust archive member size")
+        with archive.extractfile(item) as src, path.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+if not allowed.issubset(seen):
+    sys.exit("Incomplete Rust archive. A release containing migrate-linux.sh is required.")
+for line in (base / "SHA256SUMS").read_text("ascii").splitlines():
+    entry = re.fullmatch(r"([a-fA-F0-9]{64}) [ *](.+)", line)
+    if not entry or entry[2] not in files:
+        sys.exit("Invalid Rust SHA256SUMS entry")
+    files.remove(entry[2])
+    digest = hashlib.sha256()
+    with (base / entry[2]).open("rb") as src:
+        for block in iter(lambda: src.read(65536), b""):
+            digest.update(block)
+    if digest.hexdigest() != entry[1].lower():
+        sys.exit("Rust archive member checksum mismatch")
+if files:
+    sys.exit("Missing Rust archive member checksum")
+for exe in ("bin/xboard-node", "bin/xbctl"):
+    with (base / exe).open("rb") as src:
+        header = src.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != {"arm64": b"\xb7\0", "amd64": b"\x3e\0"}[arch]:
+        sys.exit("Rust binary architecture mismatch")
+PY
+}
+
+rust_upgrade() {
+    # Set only by the local migration launcher after checking the host's release-base.
+    local DEFAULT_DOWNLOAD_BASE="${XBOARD_RUST_MIGRATION_BASE:-$DEFAULT_DOWNLOAD_BASE}"
+    rust_stage_release migration "$@"
+}
+
+rust_stage_release() {
+    local purpose=$1
+    shift
+    local version="" package="" action="" name artifact script key
+    local XBOARD_RELEASE_MANIFEST="${XBOARD_RELEASE_MANIFEST:-}"
+    while (( $# )); do
+        case "$1" in
+            --version)
+                [[ -z "$version" && -n "${2:-}" ]] || rust_fail "Expected one --version VERSION"
+                version=$2
+                shift 2 ;;
+            --rust-package)
+                [[ -z "$package" && "${2:-}" == /* ]] || rust_fail "Expected one absolute --rust-package path"
+                package=$2
+                shift 2 ;;
+            --dry-run|--rollback)
+                [[ -z "$action" ]] || rust_fail "Choose only one of --dry-run or --rollback"
+                action=$1
+                shift ;;
+            *) rust_fail "Use upgrade --rust [--version VERSION] [--rust-package /path] [--dry-run|--rollback]" ;;
+        esac
+    done
+    version=${version:-$DEFAULT_RUST_VERSION}
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]] ||
+        rust_fail "A specific Rust version is required, for example $DEFAULT_RUST_VERSION"
+    check_root
+    [[ $(uname -s) == Linux ]] || rust_fail "Linux is required"
+    detect_arch
+    command -v python3 >/dev/null || rust_fail "Python 3 is required to verify the release archive"
+    name="xboard-node-rust-$version-linux-$ARCH"
+    artifact="$name.tar.gz"
+    if [[ $purpose == migration && -z "$package" && -f "${BASH_SOURCE[0]:-}" ]]; then
+        script=$(readlink -f -- "${BASH_SOURCE[0]}")
+        if [[ -e "${script%/*}/dist/$artifact" || -L "${script%/*}/dist/$artifact" ]]; then
+            package="${script%/*}/dist/$artifact"
+            # A standalone installer in /tmp must not pick up another user's
+            # archive and matching checksum from a pre-created /tmp/dist.
+            python3 -I -S - "$script" "$package" "$XBOARD_RELEASE_MANIFEST" <<'PY'
+from pathlib import Path
+import sys
+
+script, package = map(Path, sys.argv[1:3])
+trusted = {0, script.stat().st_uid}
+paths = [package.parent, package]
+if not sys.argv[3]:
+    paths.append(Path(str(package) + ".sha256"))
+for path in paths:
+    if path.is_symlink() or not path.exists() or path.stat().st_uid not in trusted or path.stat().st_mode & 0o002:
+        sys.exit("Untrusted or incomplete dist package. Supply --rust-package from a trusted location.")
+PY
+        fi
+    fi
+    umask 077
+    TMP_DIR=$(mktemp -d /var/tmp/xboard-rust.XXXXXXXX)
+    if [[ -n "$package" ]]; then
+        [[ "${package##*/}" == "$artifact" && -f "$package" && ! -L "$package" ]] ||
+            rust_fail "Expected a regular file named $artifact"
+        cp -- "$package" "$TMP_DIR/$artifact"
+    else
+        rust_download "$version" "$artifact"
+    fi
+    local XBOARD_RELEASE_PUBLIC_KEY="${XBOARD_RELEASE_PUBLIC_KEY:-}"
+    local rust_key=/etc/xboard-node-rust/release-public.pem go_key=/etc/xboard-node/release-public.pem
+    # A leftover Rust key must never displace the Go installation's pin
+    # during the first migration. Rust updates can use a rotated Rust key.
+    if [[ -z $XBOARD_RELEASE_PUBLIC_KEY && $purpose == migration &&
+          ! -f /etc/xboard-node-rust/config.yml && ( -e $go_key || -L $go_key ) ]]; then
+        XBOARD_RELEASE_PUBLIC_KEY=$go_key
+    elif [[ -z $XBOARD_RELEASE_PUBLIC_KEY && ( -e $rust_key || -L $rust_key ) ]]; then
+        XBOARD_RELEASE_PUBLIC_KEY=$rust_key
+    fi
+    key=${XBOARD_RELEASE_PUBLIC_KEY:-$go_key}
+    if [[ -n "${XBOARD_RELEASE_PUBLIC_KEY:-}" || -e "$key" || -L "$key" ]]; then
+        [[ -f "$key" && -r "$key" ]] || rust_fail "Release public key is unavailable"
+    fi
+    if [[ -z "$XBOARD_RELEASE_MANIFEST" ]]; then
+        if [[ -n "$package" ]]; then
+            XBOARD_RELEASE_MANIFEST="$package.sha256"
+        else
+            rust_download "$version" "$artifact.sha256"
+            if [[ -f "$key" ]]; then rust_download "$version" "$artifact.sha256.sig"; fi
+            XBOARD_RELEASE_MANIFEST="$TMP_DIR/$artifact.sha256"
+        fi
+    elif [[ "$XBOARD_RELEASE_MANIFEST" != /* ]]; then
+        XBOARD_RELEASE_MANIFEST="$PWD/$XBOARD_RELEASE_MANIFEST"
+    fi
+    [[ -f "$XBOARD_RELEASE_MANIFEST" ]] || rust_fail "Missing release checksum manifest"
+    [[ ! -f "$key" || -f "$XBOARD_RELEASE_MANIFEST.sig" ]] || rust_fail "Missing release signature"
+    # Always verify even offline archives. Use the same trusted RSA policy as Go.
+    verify_release_asset "$artifact" "$TMP_DIR/$artifact" rust
+    unpack_rust_release "$name"
+    chmod 0755 "$TMP_DIR/$name"/{bin/xbctl,bin/xboard-node,install-linux.sh,migrate-linux.sh}
+    if [[ -f "$TMP_DIR/$name/upgrade-linux.sh" ]]; then
+        chmod 0755 "$TMP_DIR/$name"/{upgrade-linux.sh,release-tool.sh}
+    fi
+    if [[ $purpose == update || ( $action != --rollback && -f /etc/xboard-node-rust/config.yml && -x /opt/xboard-node-rust/current/bin/xboard-node ) ]]; then
+        [[ -f "$TMP_DIR/$name/upgrade-linux.sh" ]] || rust_fail "Use a release with the Rust updater"
+        if [[ $purpose != update ]]; then
+            source "$TMP_DIR/$name/upgrade-linux.sh"
+            lock_operations
+        fi
+        apply_staged "$TMP_DIR/$name" "$version" "${action:---apply}"
+        return
+    fi
+    log_step "Verified Rust $version for Linux $ARCH, running migration ${action:---apply}"
+    "$TMP_DIR/$name/migrate-linux.sh" "${action:---apply}"
+}
+
 main() {
+    if [[ "${1:-}" == upgrade && "${2:-}" == --rust ]]; then
+        shift 2
+        rust_upgrade "$@"
+        return
+    fi
     parse_args "$@"
     case "$ACTION" in
         help)
@@ -890,6 +1095,9 @@ main() {
     esac
 
     check_root
+    if [[ -e /etc/xboard-node-rust/.go-migration ]]; then
+        rust_fail "Go installation retained for rollback. Use upgrade --rust --rollback first."
+    fi
     detect_arch
     detect_os
     ensure_systemd
