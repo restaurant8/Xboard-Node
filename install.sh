@@ -395,23 +395,48 @@ run_with_retry() {
     return 1
 }
 
+has_ca_bundle() {
+    local file
+    for file in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+        if [[ -f "$file" && -r "$file" && -s "$file" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 install_dependencies() {
+    # Do not make a working HTTPS client depend on a package index refresh
+    # or on an unrelated pending package upgrade.
+    local missing=()
+    command -v curl >/dev/null 2>&1 || missing+=(curl)
+    has_ca_bundle || missing+=(ca-certificates)
+    if (( ${#missing[@]} == 0 )); then
+        return 0
+    fi
+    log_step "Missing dependencies: ${missing[*]}"
     case "$OS" in
         ubuntu|debian)
             DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -qq curl wget ca-certificates >/dev/null 2>&1
+            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -qq "${missing[@]}"
             ;;
         centos|rhel|rocky|almalinux|fedora)
             if command -v dnf >/dev/null 2>&1; then
-                run_with_retry 5 3 dnf install -y -q curl wget ca-certificates >/dev/null 2>&1
+                run_with_retry 5 3 dnf install -y -q "${missing[@]}"
             else
-                run_with_retry 5 3 yum install -y -q curl wget ca-certificates >/dev/null 2>&1
+                run_with_retry 5 3 yum install -y -q "${missing[@]}"
             fi
             ;;
         *)
             log_warn "OS ${OS} is not in the official support set; continuing best-effort"
             ;;
     esac
+}
+
+prepare_downloads() {
+    detect_arch
+    detect_os
+    install_dependencies
 }
 
 ensure_dirs() {
@@ -843,6 +868,12 @@ perform_uninstall() {
     if [ "$PURGE" -eq 1 ]; then
         rm -rf "$INSTALL_ROOT"
         log_info "Removed ${INSTALL_ROOT}"
+        local profile=/etc/sysctl.d/99-xboard-node.conf
+        if [[ -f "$profile" && ! -L "$profile" &&
+            $(head -n 1 "$profile") == '# Managed by xboard-node (systune)'* ]]; then
+            rm -f "$profile"
+            log_info "Removed $profile (live settings remain until reboot)"
+        fi
     else
         rm -f "$INSTALL_META"
         log_info "Config preserved under ${INSTALL_ROOT}"
@@ -875,6 +906,18 @@ perform_status() {
     fi
 }
 
+check_go_paths() {
+    # A migration keeps the original Go service and files for rollback.
+    if [[ -e /etc/xboard-node-rust/.go-migration || -e /usr/local/bin/.xbctl-xboard-go ]]; then
+        log_error "Go files are reserved for Rust migration rollback. Resolve the migration first."
+        exit 1
+    fi
+    if [[ -L "$CLI_PATH" && $(readlink "$CLI_PATH") == /opt/xboard-node-rust/* ]]; then
+        log_error "$CLI_PATH belongs to Xboard Node Rust. Refusing to replace or remove it."
+        exit 1
+    fi
+}
+
 main() {
     parse_args "$@"
     case "$ACTION" in
@@ -890,16 +933,16 @@ main() {
     esac
 
     check_root
-    detect_arch
-    detect_os
     ensure_systemd
-    install_dependencies
+    check_go_paths
 
     case "$ACTION" in
         install)
+            prepare_downloads
             perform_install
             ;;
         upgrade)
+            prepare_downloads
             perform_upgrade
             ;;
         uninstall)
