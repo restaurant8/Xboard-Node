@@ -1,0 +1,20 @@
+name: Publish verified packages
+on:
+  push:
+    branches: ['incoming/**']
+permissions:
+  contents: write
+concurrency:
+  group: public-releases
+  cancel-in-progress: false
+jobs:
+  receive:
+    if: github.repository_id == '1519362266' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check files and publish from an installer-only history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash receive.sh
