@@ -5,7 +5,7 @@ set +x
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=0.1.0-beta.6
+version=0.1.0-beta.7
 old=/etc/xboard-node
 etc=/etc/xboard-node-rust
 unit=xboard-node-rust.service
@@ -21,8 +21,8 @@ fetch_package() {
     local arch digest name url
     [[ $(uname -s) == Linux ]] || die '仅支持 Linux。'
     case "$(uname -m)" in
-        x86_64|amd64) arch=amd64; digest=5a9a353885fedc2f52b149aa24395fcb6cc6433ffb0f07af7a486cfd8f144eb1 ;;
-        aarch64|arm64) arch=arm64; digest=ac233bec610696d6eef6e237c8139e0d033647b1678f2fa7d2fdc3a68d19a487 ;;
+        x86_64|amd64) arch=amd64; digest=7c85474716a6ed9d14215be29a2c98e0381ffc7d84fee0b3d9801b52b16c438a ;;
+        aarch64|arm64) arch=arm64; digest=caf7e8e4a79cf11105ed05f9666c44b50965574df7daa6252cd1032e08762faa ;;
         *) die '仅支持 Linux amd64 和 arm64。' ;;
     esac
     name=xboard-node-rust-$version-linux-$arch
@@ -152,14 +152,17 @@ main() {
     printf '将全新安装 Rust %s，绑定 %s #%s 到 %s。\n' "$version" "$mode" "$id" "$panel"
     fetch_package
     if [[ -d $old ]]; then
-        echo '发现已卸载 Go 的残留。PURGE 将在 Rust 就绪后永久删除 /etc/xboard-node 下所有绑定、凭据、备份和证书。'
-        echo '若有待上报流量，将单独归档至 /root 供核账。请先保存所需证书。'
+        echo '发现旧 Go 配置目录 /etc/xboard-node。'
+        echo '  1) 清理旧目录，等 Rust 就绪后再删除'
+        echo '  2) 保留旧目录，继续安装 Rust'
+        echo '选 1 将永久删除旧绑定、凭据、备份和证书。请先保存所需证书。'
+        echo '清理前会将待上报流量另存至 /root 供核账。'
         # Only a terminal can confirm deletion. Never interpret the token as a response.
-        read -r -p '输入 PURGE 清理旧目录，KEEP 保留，其余输入取消 ' reply </dev/tty ||
+        IFS= read -r -p '请选择 1 或 2，直接回车或其他输入取消安装：' reply </dev/tty ||
             die '需要在交互终端确认旧配置的处理方式。'
         case "$reply" in
-            PURGE) purge_identity=$(stat -c '%d:%i' "$old") ;;
-            KEEP) ;;
+            1) purge_identity=$(stat -c '%d:%i' "$old") ;;
+            2) ;;
             *) die '已取消，旧文件保持原样。' ;;
         esac
     fi
