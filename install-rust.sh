@@ -5,7 +5,7 @@ set +x
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=0.1.0-beta.8
+version=0.1.0-beta.9
 old=/etc/xboard-node
 etc=/etc/xboard-node-rust
 unit=xboard-node-rust.service
@@ -21,8 +21,8 @@ fetch_package() {
     local arch digest name url
     [[ $(uname -s) == Linux ]] || die '仅支持 Linux。'
     case "$(uname -m)" in
-        x86_64|amd64) arch=amd64; digest=3979ca0223276f93bbf2341acf2f46376ed24a5a485babd6fb01b063bf81d7b2 ;;
-        aarch64|arm64) arch=arm64; digest=fbc6b608bb6efc84c851275892c56f56c3382454a10b388dc0bb25b27076dbeb ;;
+        x86_64|amd64) arch=amd64; digest=0f3e60c8d2f7dc6f4f2e11ef20429090ff2ded64faeb33c5b4b84262e5991cfb ;;
+        aarch64|arm64) arch=arm64; digest=606dee47043b3e54193e0948bf3e446db406e03c62fb9d3aafbd888c3c8636f6 ;;
         *) die '仅支持 Linux amd64 和 arm64。' ;;
     esac
     name=xboard-node-rust-$version-linux-$arch
