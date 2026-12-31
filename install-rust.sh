@@ -5,7 +5,7 @@ set +x
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=0.1.0-beta.5
+version=0.1.0-beta.6
 old=/etc/xboard-node
 etc=/etc/xboard-node-rust
 unit=xboard-node-rust.service
@@ -21,8 +21,8 @@ fetch_package() {
     local arch digest name url
     [[ $(uname -s) == Linux ]] || die '仅支持 Linux。'
     case "$(uname -m)" in
-        x86_64|amd64) arch=amd64; digest=ca4d854b0b7ec09fe78c0101e912869dbe32e609fcf8444241bcdbeadf5e5783 ;;
-        aarch64|arm64) arch=arm64; digest=166189a46474d8fb46ad1192336d5b3f102782c09d6922dd12066f56a50daf17 ;;
+        x86_64|amd64) arch=amd64; digest=5a9a353885fedc2f52b149aa24395fcb6cc6433ffb0f07af7a486cfd8f144eb1 ;;
+        aarch64|arm64) arch=arm64; digest=ac233bec610696d6eef6e237c8139e0d033647b1678f2fa7d2fdc3a68d19a487 ;;
         *) die '仅支持 Linux amd64 和 arm64。' ;;
     esac
     name=xboard-node-rust-$version-linux-$arch
@@ -36,7 +36,7 @@ fetch_package() {
     cd "$name"
     sha256sum -c SHA256SUMS >/dev/null
     [[ $(bin/xboard-node -v) == "xboard-node $version (Rust)" && $(bin/xbctl version) == "xbctl $version (Rust)" ]] ||
-        die '程序无法运行，请核对系统架构、glibc 和 /var/tmp 执行权限。'
+        die '程序无法运行，请核对系统架构和 /var/tmp 执行权限。'
     echo '安装包校验通过。'
 }
 
@@ -122,47 +122,58 @@ remove_old_go() {
 }
 
 main() {
-    local mode=node id='' panel='' reply ready=0 i
+    local mode=node id='' panel='' reply ready=0 i via_stdin=0 credential=''
     while (( $# )); do
         case "$1" in
-            --check) [[ $# == 1 && -z $panel && -z $id ]] || die '请单独使用 --check。'; fetch_package; return ;;
+            --check) [[ $# == 1 && -z $panel && -z $id && $via_stdin == 0 ]] || die '请单独使用 --check。'; fetch_package; return ;;
+            --token-stdin) via_stdin=1; shift ;;
             --panel|--panel-url) panel=${2:?请提供面板通讯地址}; shift 2 ;;
             --node-id|--machine-id)
                 [[ -z $id ]] || die '只能指定一个节点或机器。'
                 if [[ $1 == --machine-id ]]; then mode=machine; fi
                 id=${2:?请提供 ID}; shift 2 ;;
-            --help|-h) echo 'bash install-rust.sh [--check | [--panel https://域名] [--node-id ID | --machine-id ID]]'; return ;;
+            --help|-h) echo 'bash install-rust.sh [--check | [--panel https://域名] [--node-id ID | --machine-id ID] [--token-stdin]]'; return ;;
             *) die '参数错误，请使用 --help。令牌应在终端提示时输入。' ;;
         esac
     done
+    if (( via_stdin )); then
+        [[ -n $panel && -n $id ]] || die '--token-stdin 需要同时提供通讯地址和节点或机器 ID。'
+        IFS= read -r credential || [[ -n $credential ]] || die '没有读取到通讯令牌。'
+        [[ -n $credential && $credential != *"'"* && $credential != *\\* && ! $credential =~ [[:cntrl:]] ]] ||
+            die '通讯令牌为空或包含不支持的字符。'
+    fi
     check_host
+    if [[ -z $panel ]]; then read -r -p '面板通讯地址（https://域名，可带端口） ' panel </dev/tty; fi
+    panel=${panel%/}
+    [[ $panel =~ ^https://([a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]{1,5})?$ ]] ||
+        die '请使用完整 HTTPS 地址，不带路径或凭据。'
+    if [[ -z $id ]]; then read -r -p '节点 ID ' id </dev/tty; fi
+    [[ $id =~ ^[1-9][0-9]*$ ]] || die 'ID 应为正整数。'
+    printf '将全新安装 Rust %s，绑定 %s #%s 到 %s。\n' "$version" "$mode" "$id" "$panel"
     fetch_package
-    # Keep prompts and the token on the terminal even when the script is piped into Bash.
-    # Limit the redirection to this block so Bash resumes reading the original script.
-    {
-        if [[ -z $panel ]]; then read -r -p '面板通讯地址（https://域名，可带端口） ' panel; fi
-        panel=${panel%/}
-        [[ $panel =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]] || die '请使用完整 HTTPS 地址，不带路径或凭据。'
-        if [[ -z $id ]]; then read -r -p '节点 ID ' id; fi
-        [[ $id =~ ^[1-9][0-9]*$ ]] || die 'ID 应为正整数。'
-        printf '将全新安装 Rust %s，绑定 %s #%s 到 %s。\n' "$version" "$mode" "$id" "$panel"
-        if [[ -d $old ]]; then
-            echo '发现已卸载 Go 的残留。PURGE 将在 Rust 就绪后永久删除 /etc/xboard-node 下所有绑定、凭据、备份和证书。'
-            echo '若有待上报流量，将单独归档至 /root 供核账。请先保存所需证书。'
-            read -r -p '输入 PURGE 清理旧目录，KEEP 保留，其余输入取消 ' reply
-            case "$reply" in
-                PURGE) purge_identity=$(stat -c '%d:%i' "$old") ;;
-                KEEP) ;;
-                *) die '已取消，旧文件保持原样。' ;;
-            esac
-        fi
-        ./install-linux.sh
+    if [[ -d $old ]]; then
+        echo '发现已卸载 Go 的残留。PURGE 将在 Rust 就绪后永久删除 /etc/xboard-node 下所有绑定、凭据、备份和证书。'
+        echo '若有待上报流量，将单独归档至 /root 供核账。请先保存所需证书。'
+        # Only a terminal can confirm deletion. Never interpret the token as a response.
+        read -r -p '输入 PURGE 清理旧目录，KEEP 保留，其余输入取消 ' reply </dev/tty ||
+            die '需要在交互终端确认旧配置的处理方式。'
+        case "$reply" in
+            PURGE) purge_identity=$(stat -c '%d:%i' "$old") ;;
+            KEEP) ;;
+            *) die '已取消，旧文件保持原样。' ;;
+        esac
+    fi
+    ./install-linux.sh </dev/null
+    # xbctl owns the migration lock during validation and activation.
+    local -a bind=("$cli" bind "add-$mode" --panel-url "$panel" "--$mode-id" "$id" --token-stdin)
+    flock -u 9
+    if (( via_stdin )); then
+        printf '%s\n' "$credential" | "${bind[@]}" || die '绑定未完成，请核对地址、授权、协议和证书。'
+        unset credential
+    else
         echo '请输入对应的节点或机器令牌后按回车（不回显）。'
-        # xbctl owns the migration lock throughout validation and activation.
-        flock -u 9
-        "$cli" bind "add-$mode" --panel-url "$panel" "--$mode-id" "$id" --token-stdin ||
-            die '绑定未完成，保留原 Go 目录。请核对地址、授权、协议和证书。'
-    } </dev/tty
+        "${bind[@]}" </dev/tty || die '绑定未完成，请核对地址、授权、协议和证书。'
+    fi
     flock -n 9 || die '其他管理操作正在进行，保留原 Go 目录。'
     for i in {1..90}; do
         if systemctl is-active --quiet "$unit" && curl -q --noproxy '*' --max-time 2 -fsS http://127.0.0.1:65530/readyz >/dev/null 2>&1; then
