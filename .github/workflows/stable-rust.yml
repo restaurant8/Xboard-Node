@@ -1,0 +1,15 @@
+name: Update stable Rust installer
+on:
+  release:
+    types: [published, released]
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    if: >-
+      github.repository == 'restaurant8/Xboard-Node' &&
+      startsWith(github.event.release.tag_name, 'rust-v') &&
+      !github.event.release.draft && !github.event.release.prerelease
+    uses: restaurant8/Xboard-Node/.github/workflows/stable-rust.yml@main
