@@ -5,7 +5,7 @@ set +x
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=0.1.0
+version=0.1.1
 old=/etc/xboard-node
 etc=/etc/xboard-node-rust
 unit=xboard-node-rust.service
@@ -21,16 +21,16 @@ fetch_package() {
     local arch digest name url
     [[ $(uname -s) == Linux ]] || die '仅支持 Linux。'
     case "$(uname -m)" in
-        x86_64|amd64) arch=amd64; digest=56c34c7fd48e96b0d3e23561096cf98440d1419aa609706a69f66f764bbcebf5 ;;
-        aarch64|arm64) arch=arm64; digest=a36b120c828966a07c2425c4b7b2ff60f289e8aa4bc20a5009c70534d3ea94b8 ;;
+        x86_64|amd64) arch=amd64; digest=38d588c02025d9937a615785b30dd2187b07738821f9e80da61cc22f33f689e8 ;;
+        aarch64|arm64) arch=arm64; digest=5d8a121188fc4737fd203883306c73149839c5e529fa74c2e8e3a86d88b40ad7 ;;
         *) die '仅支持 Linux amd64 和 arm64。' ;;
     esac
     name=xboard-node-rust-$version-linux-$arch
     url=https://github.com/restaurant8/Xboard-Node/releases/download/rust-v$version/$name.tar.gz
     stage=$(mktemp -d /var/tmp/xb-rust.XXXXXXXX)
     cd "$stage"
-    echo "正在下载 Rust $version ($arch)"
-    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$name.tar.gz" "$url"
+    echo "正在下载 Rust $version ($arch)，已包含自动签发和续签组件"
+    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 1200 --speed-time 60 --speed-limit 1 -o "$name.tar.gz" "$url"
     printf '%s  %s\n' "$digest" "$name.tar.gz" | sha256sum -c -
     tar xzf "$name.tar.gz"
     cd "$name"
@@ -178,7 +178,7 @@ main() {
         "${bind[@]}" </dev/tty || die '绑定未完成，请核对地址、授权、协议和证书。'
     fi
     flock -n 9 || die '其他管理操作正在进行，保留原 Go 目录。'
-    for i in {1..90}; do
+    for i in {1..360}; do
         if systemctl is-active --quiet "$unit" && curl -q --noproxy '*' --max-time 2 -fsS http://127.0.0.1:65530/readyz >/dev/null 2>&1; then
             ready=1
             break
