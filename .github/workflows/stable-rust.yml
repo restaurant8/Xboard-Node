@@ -1,0 +1,46 @@
+name: Update stable Rust installer
+on:
+  release:
+    types: [published, released]
+  workflow_call:
+  workflow_dispatch:
+  # Recover if assets arrived late or publication did not emit a release event.
+  schedule:
+    - cron: '23 */6 * * *'
+
+permissions:
+  contents: write
+concurrency:
+  group: stable-rust-installer
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.repository == 'restaurant8/Xboard-Node' &&
+      (((github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'rust-v') &&
+        !github.event.release.draft && !github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verify published packages and update only the Rust installer pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp 'repos/restaurant8/Xboard-Node/releases?per_page=100' |
+            python3 -I -S .github/scripts/stable-rust.py
+          bash -n install-rust.sh
+          if git diff --quiet -- install-rust.sh; then
+            echo 'The stable installer already matches the published assets.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- install-rust.sh
+          git commit -m "Update stable Rust installer to $(sed -n 's/^version=//p' install-rust.sh)"
+          git push origin HEAD:refs/heads/main
