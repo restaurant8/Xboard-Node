@@ -5,7 +5,7 @@ set +x
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=0.1.0-beta.9
+version=0.1.0
 old=/etc/xboard-node
 etc=/etc/xboard-node-rust
 unit=xboard-node-rust.service
@@ -21,8 +21,8 @@ fetch_package() {
     local arch digest name url
     [[ $(uname -s) == Linux ]] || die '仅支持 Linux。'
     case "$(uname -m)" in
-        x86_64|amd64) arch=amd64; digest=0f3e60c8d2f7dc6f4f2e11ef20429090ff2ded64faeb33c5b4b84262e5991cfb ;;
-        aarch64|arm64) arch=arm64; digest=606dee47043b3e54193e0948bf3e446db406e03c62fb9d3aafbd888c3c8636f6 ;;
+        x86_64|amd64) arch=amd64; digest=56c34c7fd48e96b0d3e23561096cf98440d1419aa609706a69f66f764bbcebf5 ;;
+        aarch64|arm64) arch=arm64; digest=a36b120c828966a07c2425c4b7b2ff60f289e8aa4bc20a5009c70534d3ea94b8 ;;
         *) die '仅支持 Linux amd64 和 arm64。' ;;
     esac
     name=xboard-node-rust-$version-linux-$arch
@@ -192,6 +192,7 @@ main() {
     systemctl is-active "$unit"
     remove_old_go
     echo 'Rust 已就绪并启用开机启动。查看绑定 xbctl-rust list，查看日志 xbctl-rust logs。'
+    echo '流量限制默认关闭。可在面板「后端管理」中选择本机，设置暂停、月额度和重置日期。'
 }
 
 main "$@"
